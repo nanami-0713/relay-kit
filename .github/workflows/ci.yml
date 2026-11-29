@@ -23,6 +23,8 @@ jobs:
       - run: npm run test:gcm
       - run: npm run test:registration
       - run: npm run test:negotiation
+      - run: npm run test:streams
+      - run: npm run test:resume
       - run: npm run test:pending
       - run: npm run test:close
       - run: npm run test:watchdog

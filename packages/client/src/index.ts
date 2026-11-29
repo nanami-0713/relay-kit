@@ -1,15 +1,42 @@
 // RelayTunnelClient — the phone/browser side. Connects to the relay, completes
-// the E2E handshake as initiator, then exposes fetch() and a WebSocket-like
-// stream over the encrypted tunnel. Ported from Alma's RelayE2EClient
-// (renderer chunk connected-D8mcBngn.js:1041+) plus the fetch-over-tunnel
-// helpers distilled in test/smoke.mjs.
+// the E2E handshake as initiator, then exposes fetch(), fetchStream(), and a
+// WebSocket-like stream over the encrypted tunnel. Ported from Alma's
+// RelayE2EClient (renderer chunk connected-D8mcBngn.js:1041+).
 //
 // Transport injection keeps it usable from Capacitor/WebView: pass any
 // WebSocket constructor with the standard event API.
 
-import { E2ESession, deriveRoutingToken } from "@hsinsekai-nanami/core";
+import {
+  AckBatcher,
+  BIN,
+  BODY_SLICE,
+  BODY_WINDOW,
+  E2ESession,
+  V1_BODY_INLINE_MAX,
+  deriveRoutingToken,
+  sanitizeCloseCode,
+  sanitizeCloseReason,
+} from "@hsinsekai-nanami/core";
+import type { BinaryFrame } from "@hsinsekai-nanami/core";
 
 export type TunnelState = "idle" | "connecting" | "ready" | "error" | "closed";
+
+export type TunnelBodyInit = string | Uint8Array | ReadableStream<Uint8Array>;
+
+export interface TunnelFetchInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: TunnelBodyInit;
+  signal?: AbortSignal;
+  onChunk?: (chunk: Uint8Array) => void;
+  onHeaders?: (status: number, headers: Record<string, string>) => void;
+}
+
+export interface TunnelStreamResponse {
+  readonly status: number;
+  readonly headers: Record<string, string>;
+  readonly body: ReadableStream<Uint8Array>;
+}
 
 /** Why a tunnel died — one short line of attribution (close codes per
  *  PROTOCOL.md §9). Browsers hide transport errors, so on the client the
@@ -26,6 +53,8 @@ function closeHint(code: number | null, reason: string | null): string {
       return "agent disconnected — the desktop side went offline; retry once it is back";
     case 1015:
       return "TLS handshake failed — TLS-intercepting middlebox or wrong scheme";
+    case 4002:
+      return "E2E session ended on the agent (error or expired resume) — reconnect";
     case 4404:
       return "no agent registered for this pairing — is the desktop agent running, and is the code right?";
   }
@@ -103,14 +132,34 @@ export interface RelayTunnelClientOpts {
   quiet?: boolean;
 }
 
+const STREAM_QUEUE_MARK = 256 * 1024;
+
 interface PendingHttp {
-  resolve: (r: TunnelResponse) => void;
+  resolve?: (r: TunnelResponse) => void;
   reject: (e: Error) => void;
+  resolveHead?: (r: TunnelStreamResponse) => void;
+  headResolved: boolean;
   status: number;
   headers: Record<string, string>;
   chunks: Uint8Array[];
   onChunk?: (chunk: Uint8Array) => void;
   onHeaders?: (status: number, headers: Record<string, string>) => void;
+  // Upload streaming (tunnel v2)
+  requestSent: boolean;
+  credit: number;
+  wakeUpload: (() => void) | null;
+  uploadAborted: boolean;
+  cancelUpload?: () => void;
+  // Response streaming (fetchStream)
+  readable?: ReadableStream<Uint8Array>;
+  streamEnqueue?: (chunk: Uint8Array) => void;
+  streamClose?: () => void;
+  streamFail?: (err: Error) => void;
+  streamWaitingOnPeer: boolean;
+  waitingSince: number;
+  enqueued: number;
+  acked: number;
+  cleanupAbort?: () => void;
 }
 
 export class TunnelResponse {
@@ -146,15 +195,22 @@ export class TunnelResponse {
 
 export class TunnelWebSocket {
   #send: (f: any) => void;
-  #listeners = { open: new Set<() => void>(), message: new Set<(data: string | Uint8Array) => void>(), close: new Set<() => void>(), error: new Set<(e: string) => void>() };
+  #sendBinary?: (id: string, data: string | Uint8Array) => boolean;
+  #listeners = {
+    open: new Set<() => void>(),
+    message: new Set<(data: string | Uint8Array) => void>(),
+    close: new Set<() => void>(),
+    error: new Set<(e: string) => void>(),
+  };
   onopen: (() => void) | null = null;
   onmessage: ((data: string | Uint8Array) => void) | null = null;
   onclose: (() => void) | null = null;
   onerror: ((e: string) => void) | null = null;
   readyState = 0; // 0 connecting, 1 open, 2 closed
 
-  constructor(send: (f: any) => void) {
+  constructor(send: (f: any) => void, sendBinary?: (id: string, data: string | Uint8Array) => boolean) {
     this.#send = send;
+    this.#sendBinary = sendBinary;
   }
   #emit(ev: "open" | "close" | "error", arg?: string) {
     (this.#listeners[ev] as Set<any>).forEach((fn: any) => fn(arg));
@@ -168,13 +224,20 @@ export class TunnelWebSocket {
   }
   send(data: string | Uint8Array) {
     if (this.readyState !== 1) throw new Error("tunnel ws not open");
+    if (this.#sendBinary?.(this.#id, data)) return;
     if (typeof data === "string") this.#send({ t: "wmsg", id: this.#id, s: data });
     else this.#send({ t: "wmsg", id: this.#id, b: b64u(data) });
   }
-  close() {
+  close(code = 1000, reason = "") {
     if (this.readyState === 2) return;
     this.readyState = 2;
-    this.#send({ t: "wclose", id: this.#id, code: 1000 });
+    const cleanReason = sanitizeCloseReason(reason);
+    this.#send({
+      t: "wclose",
+      id: this.#id,
+      code: sanitizeCloseCode(code),
+      ...(cleanReason ? { reason: cleanReason } : {}),
+    });
     this.#emit("close");
   }
   // wired by RelayTunnelClient:
@@ -208,6 +271,53 @@ function b64u(bytes: Uint8Array): string {
   return btoa(s);
 }
 
+function b64Decode(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function readCancellableStream(
+  stream: ReadableStream<Uint8Array>,
+  onCancelRegister: (fn: (() => void) | undefined) => void,
+  alive: () => boolean,
+): Promise<Uint8Array | null> {
+  const reader = stream.getReader();
+  onCancelRegister(() => {
+    void reader.cancel().catch(() => {});
+  });
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      if (!alive()) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!alive()) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      parts.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    onCancelRegister(undefined);
+    reader.releaseLock();
+  }
+  if (!alive()) return null;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
 function hostOf(url: string): string {
   try {
     return new URL(url).host;
@@ -238,6 +348,9 @@ export class RelayTunnelClient {
   #connectStartedAt: number | null = null;
   #readyAt: number | null = null;
   #connectPhase: "socket" | "handshake" | "ready" = "socket";
+  #enc = new TextEncoder();
+  #dec = new TextDecoder("utf-8", { ignoreBOM: true });
+  #ackBatcher = new AckBatcher((id, n) => this.#send({ t: "ack", id, n }));
 
   constructor(opts: RelayTunnelClientOpts) {
     this.#opts = opts;
@@ -325,6 +438,7 @@ export class RelayTunnelClient {
         this.#readyWaiters = [];
       },
       onFrame: (f: any) => this.#onFrame(f),
+      onBinary: (f: BinaryFrame) => this.#onBinary(f),
       onError: (m) => this.#fail(m),
     });
     this.#session = session;
@@ -376,6 +490,7 @@ export class RelayTunnelClient {
   close() {
     this.#epoch++;
     this.#closedByUser = true;
+    this.#ackBatcher.clear();
     try {
       this.#ws?.close();
     } catch {}
@@ -417,9 +532,22 @@ export class RelayTunnelClient {
   #startWatchdog() {
     this.#stopWatchdog();
     this.#watchdogTimer = setInterval(() => {
-      // only HTTP requests count: an open-but-idle socket is a healthy
-      // stream, not a wedged request
-      if (!this.#http.size || Date.now() - this.#lastFrameAt <= (this.#opts.idleTimeoutMs ?? 45_000)) return;
+      // Only requests actively awaiting peer progress (response head, buffered
+      // fetch body, active fetchStream pull, or upload hack credit) count;
+      // compare against max(lastFrameAt, waitingSince) so resuming a paused
+      // stream gets a fresh idleTimeoutMs window.
+      const now = Date.now();
+      const idleMs = this.#opts.idleTimeoutMs ?? 45_000;
+      let stalled = false;
+      for (const p of this.#http.values()) {
+        if (!p.headResolved || p.wakeUpload !== null || p.streamWaitingOnPeer) {
+          if (now - Math.max(this.#lastFrameAt, p.waitingSince) > idleMs) {
+            stalled = true;
+            break;
+          }
+        }
+      }
+      if (!stalled) return;
       this.#fail("Tunnel went silent with a request pending");
       try {
         this.#ws?.close(); // a dead one never fires onclose: fail() already failed everything
@@ -434,6 +562,7 @@ export class RelayTunnelClient {
 
   #fail(message: string) {
     this.#stopWatchdog();
+    this.#ackBatcher.clear();
     const ws = this.#ws;
     this.#detach();
     try {
@@ -446,8 +575,22 @@ export class RelayTunnelClient {
     this.#diag({ type: "failed", error: message, hint: failHint(message), byUser: this.#closedByUser, phase: this.#connectPhase });
   }
 
+  #cancelEntryUpload(entry: PendingHttp) {
+    entry.uploadAborted = true;
+    entry.wakeUpload?.();
+    entry.wakeUpload = null;
+    const cancel = entry.cancelUpload;
+    entry.cancelUpload = undefined;
+    cancel?.();
+  }
+
   #rejectPending(e: Error) {
-    for (const [, p] of this.#http) p.reject(e);
+    for (const [, p] of this.#http) {
+      p.cleanupAbort?.();
+      this.#cancelEntryUpload(p);
+      if (p.headResolved) p.streamFail?.(e);
+      p.reject(e);
+    }
     this.#http.clear();
     for (const [, s] of this.#sockets) s._closed();
     this.#sockets.clear();
@@ -455,6 +598,7 @@ export class RelayTunnelClient {
 
   #handleClose(reason: string, code: number | null = null, closeReason: string | null = null) {
     this.#stopWatchdog();
+    this.#ackBatcher.clear();
     this.#rejectPending(new Error(reason));
     for (const w of this.#readyWaiters) w.reject(new Error(reason));
     this.#readyWaiters = [];
@@ -471,30 +615,89 @@ export class RelayTunnelClient {
   }
 
   #send(frame: any) {
-    void this.#session?.sendFrame(frame);
+    void this.#session?.sendFrame(frame).catch(() => {});
+  }
+
+  #trySendBinaryWs(id: string, data: string | Uint8Array): boolean {
+    if (!this.#session || (this.#session.version ?? 1) < 2) return false;
+    void this.#session.sendBinary(typeof data === "string" ? BIN.WTEXT : BIN.WBIN, id, data).catch(() => {});
+    return true;
+  }
+
+  #onBinary(f: BinaryFrame) {
+    this.#lastFrameAt = Date.now();
+    if (f.kind === BIN.HCHUNK) {
+      const p = this.#http.get(f.id);
+      if (!p) return;
+      const copy = new Uint8Array(f.data);
+      if (p.streamEnqueue) {
+        p.streamEnqueue(copy);
+        p.enqueued += copy.byteLength;
+      } else {
+        p.chunks.push(copy);
+        p.onChunk?.(copy);
+        if ((this.#session?.version ?? 1) >= 2) this.#ackBatcher.add(f.id, copy.byteLength);
+      }
+      return;
+    }
+    if (f.kind === BIN.WBIN || f.kind === BIN.WTEXT) {
+      const s = this.#sockets.get(f.id);
+      if (!s) return;
+      if (f.kind === BIN.WTEXT) s._message(this.#dec.decode(f.data));
+      else s._message(new Uint8Array(f.data));
+      if ((this.#session?.version ?? 1) >= 2) this.#ackBatcher.add(f.id, f.data.byteLength);
+    }
   }
 
   #onFrame(f: any) {
     this.#lastFrameAt = Date.now();
-    if (f.t === "hres" || f.t === "hchunk" || f.t === "hend" || f.t === "herr") {
+    if (f.t === "hack") {
       const p = this.#http.get(String(f.id));
+      const n = Number(f.n);
+      if (p && n > 0) {
+        p.credit = Math.min(BODY_WINDOW, p.credit + n);
+        if (p.credit > 0) {
+          p.wakeUpload?.();
+          p.wakeUpload = null;
+        }
+      }
+      return;
+    }
+    if (f.t === "hres" || f.t === "hchunk" || f.t === "hend" || f.t === "herr") {
+      const id = String(f.id);
+      const p = this.#http.get(id);
       if (!p) return;
       if (f.t === "hres") {
         p.status = f.status;
         p.headers = f.headers;
         p.onHeaders?.(f.status, f.headers);
+        if (p.resolveHead && !p.headResolved) {
+          p.headResolved = true;
+          p.resolveHead({ status: p.status, headers: p.headers, body: p.readable! });
+        }
       } else if (f.t === "hchunk") {
-        const bin = atob(f.b);
-        const out = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-        p.chunks.push(out);
-        p.onChunk?.(out);
+        const out = b64Decode(f.b);
+        if (p.streamEnqueue) {
+          p.streamEnqueue(out);
+          p.enqueued += out.byteLength;
+        } else {
+          p.chunks.push(out);
+          p.onChunk?.(out);
+          if ((this.#session?.version ?? 1) >= 2) this.#ackBatcher.add(id, out.byteLength);
+        }
       } else if (f.t === "hend") {
-        this.#http.delete(String(f.id));
-        p.resolve(new TunnelResponse(p.status ?? 0, p.headers ?? {}, p.chunks));
+        this.#http.delete(id);
+        p.cleanupAbort?.();
+        this.#cancelEntryUpload(p);
+        if (p.streamClose) p.streamClose();
+        else p.resolve?.(new TunnelResponse(p.status ?? 0, p.headers ?? {}, p.chunks));
       } else {
-        this.#http.delete(String(f.id));
-        p.reject(new Error(f.message));
+        this.#http.delete(id);
+        p.cleanupAbort?.();
+        this.#cancelEntryUpload(p);
+        const err = new Error(f.message);
+        if (p.headResolved) p.streamFail?.(err);
+        else p.reject(err);
       }
       return;
     }
@@ -507,12 +710,7 @@ export class RelayTunnelClient {
       const s = this.#sockets.get(String(f.id));
       if (!s) return;
       if (typeof f.s === "string") s._message(f.s);
-      else if (typeof f.b === "string") {
-        const bin = atob(f.b);
-        const out = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-        s._message(out);
-      }
+      else if (typeof f.b === "string") s._message(b64Decode(f.b));
       return;
     }
     if (f.t === "wclose") {
@@ -533,48 +731,271 @@ export class RelayTunnelClient {
   }
 
   /** fetch()-alike over the tunnel. Returns status/headers/body (bodies are
-   *  reassembled from hchunk frames). Pass onChunk to also observe body
-   *  chunks as they arrive, or onHeaders to observe status/headers as soon as
-   *  the response head lands (before the promise resolves) — that pair is
-   *  what a streaming consumer needs to build a live Response. Pass an
-   *  AbortSignal to cancel: the pending promise rejects immediately and an
-   *  hcancel frame tells the agent to stop fetching (the agent's answering
-   *  herr("cancelled") is ignored, the pending is already gone). */
-  async fetch(
-    path: string,
-    init: { method?: string; headers?: Record<string, string>; body?: string | Uint8Array; signal?: AbortSignal; onChunk?: (chunk: Uint8Array) => void; onHeaders?: (status: number, headers: Record<string, string>) => void } = {},
-  ): Promise<TunnelResponse> {
+   *  reassembled from hchunk frames). On v2 tunnels, large or ReadableStream
+   *  request bodies stream automatically in HBODY frames with `hack` windowing. */
+  async fetch(path: string, init: TunnelFetchInit = {}): Promise<TunnelResponse> {
+    return (await this.#request(path, init, false)) as TunnelResponse;
+  }
+
+  /** Streaming fetch() over the tunnel. Resolves as soon as response headers
+   *  arrive; `body` is a live `ReadableStream<Uint8Array>` with per-stream
+   *  downstream `ack` flow control on v2 tunnels. */
+  async fetchStream(path: string, init: TunnelFetchInit = {}): Promise<TunnelStreamResponse> {
+    return (await this.#request(path, init, true)) as TunnelStreamResponse;
+  }
+
+  async #request(path: string, init: TunnelFetchInit, streamResponse: boolean): Promise<TunnelResponse | TunnelStreamResponse> {
     await this.ready();
+    const reqEpoch = this.#epoch;
     // the await can resume after a close()/fail() already drained everything:
     // a request registered past that point would never be answered
     if (this.#state === "closed" || this.#state === "error") throw new Error("Tunnel closed");
     const signal = init.signal;
-    if (signal?.aborted) throw new Error("aborted");
+    if (signal?.aborted) {
+      if (init.body instanceof ReadableStream) void init.body.cancel().catch(() => {});
+      throw new Error("aborted");
+    }
+
     const id = `h${Math.random().toString(36).slice(2)}`;
     const method = (init.method ?? "GET").toUpperCase();
-    let b: string | undefined;
-    if (init.body != null && method !== "GET" && method !== "HEAD") {
-      b = typeof init.body === "string" ? b64u(new TextEncoder().encode(init.body)) : b64u(init.body);
+    const hasBody = init.body != null && method !== "GET" && method !== "HEAD";
+    let bodyBytes: Uint8Array | null = null;
+    if (hasBody && !(init.body instanceof ReadableStream)) {
+      bodyBytes = typeof init.body === "string" ? this.#enc.encode(init.body) : init.body!;
     }
-    const p = new Promise<TunnelResponse>((resolve, reject) => {
-      const entry: PendingHttp = { resolve, reject, status: 0, headers: {}, chunks: [], onChunk: init.onChunk, onHeaders: init.onHeaders };
+
+    const self = this;
+    let entry!: PendingHttp;
+    const p = new Promise<TunnelResponse | TunnelStreamResponse>((resolve, reject) => {
+      entry = {
+        resolve: streamResponse ? undefined : (resolve as (r: TunnelResponse) => void),
+        reject,
+        resolveHead: streamResponse ? (resolve as (r: TunnelStreamResponse) => void) : undefined,
+        headResolved: false,
+        status: 0,
+        headers: {},
+        chunks: [],
+        onChunk: init.onChunk,
+        onHeaders: init.onHeaders,
+        requestSent: false,
+        credit: BODY_WINDOW,
+        wakeUpload: null,
+        uploadAborted: false,
+        streamWaitingOnPeer: false,
+        waitingSince: Date.now(),
+        enqueued: 0,
+        acked: 0,
+      };
+
+      if (streamResponse) {
+        const setWaiting = (want: boolean) => {
+          if (want && !entry.streamWaitingOnPeer) entry.waitingSince = Date.now();
+          entry.streamWaitingOnPeer = want;
+        };
+        entry.readable = new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              entry.streamEnqueue = (chunk) => {
+                try {
+                  controller.enqueue(chunk);
+                  setWaiting((controller.desiredSize ?? 0) > 0);
+                } catch {}
+              };
+              entry.streamClose = () => {
+                setWaiting(false);
+                try {
+                  controller.close();
+                } catch {}
+              };
+              entry.streamFail = (err) => {
+                setWaiting(false);
+                try {
+                  controller.error(err);
+                } catch {}
+              };
+            },
+            pull(controller) {
+              setWaiting((controller.desiredSize ?? 0) > 0);
+              if ((self.#session?.version ?? 1) < 2) return;
+              const queued = Math.max(0, STREAM_QUEUE_MARK - (controller.desiredSize ?? STREAM_QUEUE_MARK));
+              const delivered = entry.enqueued - queued;
+              if (delivered > entry.acked && self.#http.get(id) === entry) {
+                self.#ackBatcher.add(id, delivered - entry.acked);
+                entry.acked = delivered;
+              }
+            },
+            cancel() {
+              setWaiting(false);
+              if (!self.#http.delete(id)) return;
+              entry.cleanupAbort?.();
+              self.#cancelEntryUpload(entry);
+              if (entry.requestSent) self.#send({ t: "hcancel", id });
+            },
+          },
+          { highWaterMark: STREAM_QUEUE_MARK, size: (chunk) => chunk.byteLength },
+        );
+      }
+
       if (signal) {
         const onAbort = () => {
           if (!this.#http.delete(id)) return; // already settled by a frame
-          this.#send({ t: "hcancel", id });
-          entry.reject(new Error("aborted"));
+          this.#cancelEntryUpload(entry);
+          if (entry.requestSent) this.#send({ t: "hcancel", id });
+          const err = new Error("aborted");
+          if (entry.headResolved) entry.streamFail?.(err);
+          else entry.reject(err);
         };
         signal.addEventListener("abort", onAbort, { once: true });
-        // settle through wrappers so a normally-completed request removes its
-        // own listener instead of pinning signal → entry for the app's lifetime
-        const wrap = (fn: (v: never) => void) => ((v: never) => { signal.removeEventListener("abort", onAbort); fn(v); }) as typeof fn;
-        entry.resolve = wrap(resolve as (v: never) => void) as typeof resolve;
-        entry.reject = wrap(reject as (e: never) => void) as typeof reject;
+        entry.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+        const origResolve = entry.resolve;
+        const origReject = entry.reject;
+        if (origResolve) {
+          entry.resolve = (v) => {
+            entry.cleanupAbort?.();
+            origResolve(v);
+          };
+        }
+        entry.reject = (e) => {
+          entry.cleanupAbort?.();
+          origReject(e);
+        };
       }
       this.#http.set(id, entry);
     });
-    this.#send({ t: "hreq", id, method, path, headers: init.headers ?? {}, b });
+
+    void this.#dispatchRequest(id, reqEpoch, method, path, init, hasBody, bodyBytes, entry).catch((e) => {
+      if (this.#http.delete(id)) {
+        entry.cleanupAbort?.();
+        this.#cancelEntryUpload(entry);
+        if (entry.requestSent) this.#send({ t: "hcancel", id });
+        const err = e instanceof Error ? e : new Error(String(e));
+        if (entry.headResolved) entry.streamFail?.(err);
+        else entry.reject(err);
+      }
+    });
     return p;
+  }
+
+  async #dispatchRequest(
+    id: string,
+    reqEpoch: number,
+    method: string,
+    path: string,
+    init: TunnelFetchInit,
+    hasBody: boolean,
+    bodyBytes: Uint8Array | null,
+    entry: PendingHttp,
+  ) {
+    const alive = () =>
+      this.#epoch === reqEpoch &&
+      this.#state === "ready" &&
+      this.#http.get(id) === entry &&
+      !entry.uploadAborted;
+
+    if (!alive()) {
+      if (init.body instanceof ReadableStream) void init.body.cancel().catch(() => {});
+      return;
+    }
+
+    if (
+      hasBody &&
+      this.#session!.version === null &&
+      (init.body instanceof ReadableStream || (bodyBytes !== null && bodyBytes.byteLength > V1_BODY_INLINE_MAX))
+    ) {
+      await this.#session!.waitVersion(2_000);
+      if (!alive()) {
+        if (init.body instanceof ReadableStream) void init.body.cancel().catch(() => {});
+        return;
+      }
+    }
+
+    const useV2 = (this.#session!.version ?? 1) >= 2;
+    const streamBody =
+      hasBody &&
+      (init.body instanceof ReadableStream || (bodyBytes !== null && bodyBytes.byteLength > V1_BODY_INLINE_MAX));
+    if (hasBody && !(useV2 && streamBody)) {
+      const bytes =
+        bodyBytes ??
+        (await readCancellableStream(
+          init.body as ReadableStream<Uint8Array>,
+          (fn) => {
+            entry.cancelUpload = fn;
+          },
+          alive,
+        ));
+      if (!bytes || !alive()) return;
+      entry.requestSent = true;
+      this.#send({ t: "hreq", id, method, path, headers: init.headers ?? {}, b: b64u(bytes) });
+      return;
+    }
+
+    if (hasBody && useV2 && streamBody) {
+      entry.requestSent = true;
+      this.#send({ t: "hreq", id, method, path, headers: init.headers ?? {}, stream: true });
+      await this.#pumpUpload(id, reqEpoch, entry, bodyBytes ?? (init.body as ReadableStream<Uint8Array>));
+      return;
+    }
+
+    entry.requestSent = true;
+    this.#send({ t: "hreq", id, method, path, headers: init.headers ?? {} });
+  }
+
+  async #pumpUpload(id: string, reqEpoch: number, entry: PendingHttp, source: Uint8Array | ReadableStream<Uint8Array>) {
+    const live = () =>
+      this.#epoch === reqEpoch &&
+      this.#state === "ready" &&
+      this.#http.get(id) === entry &&
+      !entry.uploadAborted;
+
+    const sendBytes = async (buf: Uint8Array): Promise<boolean> => {
+      let off = 0;
+      while (off < buf.byteLength) {
+        while (entry.credit <= 0 && live()) {
+          entry.waitingSince = Date.now();
+          await new Promise<void>((resolve) => {
+            entry.wakeUpload = resolve;
+          });
+        }
+        if (!live()) return false;
+        const take = Math.min(buf.byteLength - off, BODY_SLICE, entry.credit);
+        const slice = buf.subarray(off, off + take);
+        off += take;
+        entry.credit -= slice.byteLength;
+        await this.#session?.sendBinary(BIN.HBODY, id, slice);
+      }
+      return true;
+    };
+
+    if (source instanceof Uint8Array) {
+      if (!(await sendBytes(source))) return;
+    } else {
+      const reader = source.getReader();
+      entry.cancelUpload = () => {
+        void reader.cancel().catch(() => {});
+      };
+      try {
+        for (;;) {
+          if (!live()) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!live()) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          if (!(await sendBytes(value))) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+        }
+      } finally {
+        entry.cancelUpload = undefined;
+        reader.releaseLock();
+      }
+    }
+    if (live()) this.#send({ t: "hreqend", id });
   }
 
   /** Open a WebSocket-like stream over the tunnel to ws://127.0.0.1:<port><path>.
@@ -584,7 +1005,10 @@ export class RelayTunnelClient {
     // same resume-after-close race as fetch(): never register past a teardown
     if (this.#state === "closed" || this.#state === "error") throw new Error("Tunnel closed");
     const id = `w${Math.random().toString(36).slice(2)}`;
-    const sock = new TunnelWebSocket((f) => this.#send(f));
+    const sock = new TunnelWebSocket(
+      (f) => this.#send(f),
+      (sockId, data) => this.#trySendBinaryWs(sockId, data),
+    );
     this.#sockets.set(id, sock);
     sock._attach(id);
     const opened = new Promise<void>((resolve, reject) => {

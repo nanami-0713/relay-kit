@@ -2,9 +2,40 @@
 
 ## Unreleased
 
+- **Protocol v2 across both hops (`RELAY_PROTOCOL_VERSION = 2`, `TUNNEL_VERSION = 2`):**
+  - **Binary framing (`BIN.{HCHUNK,HBODY,WBIN,WTEXT}`):** eliminates the double
+    base64+JSON encoding tax on both the `agent ↔ relay` hop and inside the
+    E2E ciphertext stream (`[kind:u8][idLen:u8][id][payload]`), while retaining
+    full backward compatibility when either peer negotiates v1.
+  - **Streamed request bodies (`hreq.stream`, `HBODY`, `hreqend`, `hack`):**
+    `client.fetch()` and `client.fetchStream()` keep known-length bodies
+    `<= 512 KiB` inline (`Content-Length` preserved) and automatically stream
+    large (`> 512 KiB`) and `ReadableStream` uploads in `64 KiB` slices under a
+    `1 MiB` per-request `hack` credit window, lifting the ~700 KB CF Workers
+    single-frame upload ceiling to multi-MB uploads.
+  - **Streaming responses & per-stream flow control (`fetchStream()`, `ack`):**
+    `RelayTunnelClient.fetchStream()` resolves as soon as `hres` arrives with a
+    live `ReadableStream<Uint8Array>`; `E2EResponder` bounds each HTTP/WS stream
+    by `STREAM_WINDOW = 1 MiB` via `AckBatcher` (`ack`), so a slow/stalled
+    stream never head-of-line blocks other concurrent requests on the tunnel.
+  - **Seamless agent `resume` (`30s` grace) + preemption cleanup:** unexpected
+    agent disconnects (`code !== 1000`) park open phone tunnels (`park:<id>` in
+    DO storage, capped at 256 frames / 256 KiB) and replay them when the agent
+    reconnects with `resume`; intentional `1000` closes and unresumed
+    preemptions close old phones immediately with `1011` instead of leaving
+    black-hole sockets.
+  - **CF Hibernation close handshake & close sanitization + `LOCATION_HINT`:**
+    `RelayRoom.webSocketClose` completes the WebSocket close handshake (fixing
+    the ~10 s `CLOSING → 1006` stall), `wclose` sanitizes close codes
+    (`1000` / `3000–4999`) and truncates UTF-8 close reasons (`≤ 120` bytes),
+    and `workers/relay` accepts optional `LOCATION_HINT` and `RESUME_GRACE_MS`.
+  - New tests: `test/v2-streams.mjs`, `test/resume.mjs`, plus multi-MB live
+    Worker upload/stream and DO resume coverage in `test/live.mjs` and
+    `test/workers.mjs`.
+
 - **Version negotiation, on both hops — reserved now so later frame-format
-  changes don't need a flag day.** No behavior change yet: everything is
-  still version 1.
+  changes don't need a flag day.** Foundation for the Protocol v2 framing and
+  streaming changes above.
   - agent ↔ relay: `register` offers `proto`, `registered` answers
     `min(agent, relay)`; missing = 1 either way. `RelayAgent.getStatus()`
     gains `relayProtocol`; relays accept `RELAY_PROTOCOL` to cap the offer

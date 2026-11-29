@@ -5,7 +5,8 @@
 // so out-of-order arrivals can't interleave crypto ops.
 
 import { b64uDecode, b64uEncode, deriveSessionKeys, generateEphemeral, GcmStream, timingSafeEqual } from "./crypto.ts";
-import { TUNNEL_VERSION } from "./frames.ts";
+import { decodeBinaryFrame, encodeBinaryFrame, TUNNEL_VERSION } from "./frames.ts";
+import type { BinaryFrame } from "./frames.ts";
 
 export type E2ERole = "initiator" | "responder";
 
@@ -15,6 +16,7 @@ export interface E2ESessionOpts {
   send: (data: string | Uint8Array) => void;
   onReady: () => void;
   onFrame: (frame: unknown) => void;
+  onBinary?: (frame: BinaryFrame) => void;
   onError: (message: string) => void;
   /** Tunnel version to announce (default TUNNEL_VERSION). Tests override it. */
   version?: number;
@@ -26,9 +28,11 @@ export class E2ESession {
   #send: (data: string | Uint8Array) => void;
   #onReady: () => void;
   #onFrame: (frame: unknown) => void;
+  #onBinary?: (frame: BinaryFrame) => void;
   #onError: (message: string) => void;
   #version: number;
   #peerVersion: number | null = null;
+  #versionWaiters: ((v: number) => void)[] = [];
   #eph: Awaited<ReturnType<typeof generateEphemeral>> | null = null;
   #myNonce = crypto.getRandomValues(new Uint8Array(16));
   #keys: Awaited<ReturnType<typeof deriveSessionKeys>> | null = null;
@@ -39,7 +43,7 @@ export class E2ESession {
   #outgoing: Promise<void> = Promise.resolve();
   #incoming: Promise<void> = Promise.resolve();
   #enc = new TextEncoder();
-  #dec = new TextDecoder();
+  #dec = new TextDecoder("utf-8", { ignoreBOM: true });
 
   constructor(opts: E2ESessionOpts) {
     this.#role = opts.role;
@@ -47,8 +51,11 @@ export class E2ESession {
     this.#send = opts.send;
     this.#onReady = opts.onReady;
     this.#onFrame = opts.onFrame;
+    this.#onBinary = opts.onBinary;
     this.#onError = opts.onError;
-    this.#version = opts.version ?? TUNNEL_VERSION;
+    // Callers that omit `onBinary` only speak JSON v1; advertising v2 without
+    // a binary handler would cause the peer to emit binary frames that drop.
+    this.#version = opts.version ?? (opts.onBinary ? TUNNEL_VERSION : 1);
   }
 
   async start() {
@@ -74,16 +81,71 @@ export class E2ESession {
     return this.#peerVersion === null ? null : Math.min(this.#version, this.#peerVersion);
   }
 
-  /** Queue a frame; flushes once the handshake completes. Order is preserved. */
+  /** Waits briefly for the peer's encrypted `hello` to resolve the tunnel
+   *  version, falling back to 1 on timeout (for legacy peers that send no `hello`). */
+  waitVersion(timeoutMs = 2_000): Promise<number> {
+    const v = this.version;
+    if (v !== null) return Promise.resolve(v);
+    if (this.#state === "failed") return Promise.resolve(1);
+    return new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        const idx = this.#versionWaiters.indexOf(onResolved);
+        if (idx >= 0) this.#versionWaiters.splice(idx, 1);
+        resolve(this.version ?? 1);
+      }, timeoutMs);
+      const onResolved = (resolved: number) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(resolved);
+      };
+      this.#versionWaiters.push(onResolved);
+    });
+  }
+
+  #setPeerVersion(v: number) {
+    this.#peerVersion = v;
+    const resolved = Math.min(this.#version, v);
+    const waiters = this.#versionWaiters;
+    this.#versionWaiters = [];
+    for (const w of waiters) w(resolved);
+  }
+
+  /** Queue a JSON frame; flushes once the handshake completes. Order is preserved. */
   sendFrame(frame: unknown): Promise<void> {
     if (this.#state === "failed") return Promise.resolve();
     if (this.#state !== "ready" || !this.#sendStream) {
       this.#outbox.push(frame);
       return Promise.resolve();
     }
+    return this.#enqueueSeal(() => this.#enc.encode(JSON.stringify(frame)));
+  }
+
+  /** Queue a binary frame (`[kind: u8][idLen: u8][id][payload]`) directly inside AES-GCM.
+   *  Waits until peer capability is negotiated and rejects if the peer speaks v1. */
+  sendBinary(kind: number, id: string, payload: Uint8Array | string): Promise<void> {
+    const raw = encodeBinaryFrame(kind, id, payload);
+    if (this.#state === "failed") return Promise.reject(new Error("E2E session failed"));
+    const p = this.#outgoing.then(async () => {
+      const v = this.version ?? (await this.waitVersion(2_000));
+      if (this.#state === "failed" || !this.#sendStream) throw new Error("E2E session failed");
+      if (v < 2) throw new RangeError("Peer negotiated tunnel v1; binary frames require v2");
+      const wire = await this.#sendStream.seal(raw);
+      this.#send(wire);
+    });
+    this.#outgoing = p.catch((e) => {
+      if (!(e instanceof RangeError)) this.#fail(e instanceof Error ? e.message : String(e));
+    });
+    return p;
+  }
+
+  #enqueueSeal(buildPlaintext: () => Uint8Array): Promise<void> {
     const p = this.#outgoing.then(async () => {
       if (this.#state === "failed" || !this.#sendStream) throw new Error("E2E session failed");
-      const wire = await this.#sendStream.seal(this.#enc.encode(JSON.stringify(frame)));
+      const wire = await this.#sendStream.seal(buildPlaintext());
       this.#send(wire);
     });
     this.#outgoing = p.catch((e) => this.#fail(e instanceof Error ? e.message : String(e)));
@@ -104,6 +166,14 @@ export class E2ESession {
       } else {
         if (!this.#recvStream) return;
         const plain = await this.#recvStream.open(data);
+        if (plain.length > 0 && plain[0] >= 1 && plain[0] <= 4) {
+          if (this.#peerVersion === null) this.#setPeerVersion(2);
+          const decoded = decodeBinaryFrame(plain);
+          if (!decoded) throw new Error("Malformed E2E binary frame");
+          if (!this.#onBinary) throw new Error("Received binary E2E frame without onBinary handler");
+          this.#onBinary(decoded);
+          return;
+        }
         const frame = JSON.parse(this.#dec.decode(plain));
         // The peer's first encrypted frame tells us its version: a `hello`
         // (consumed here), or anything else from a v1 peer that sends none.
@@ -112,10 +182,10 @@ export class E2ESession {
         if (this.#peerVersion === null) {
           if (frame?.t === "hello") {
             const v = Number(frame.v);
-            this.#peerVersion = Number.isInteger(v) && v >= 1 ? v : 1;
+            this.#setPeerVersion(Number.isInteger(v) && v >= 1 ? v : 1);
             return;
           }
-          this.#peerVersion = 1;
+          this.#setPeerVersion(1);
         }
         this.#onFrame(frame);
       }
@@ -177,6 +247,7 @@ export class E2ESession {
     // Responder receives ok -> verify confirmInitiator.
     if (this.#role === "responder" && msg.t === "ok" && this.#state === "await-ok") {
       if (!timingSafeEqual(b64uDecode(String(msg.ci)), this.#keys!.confirmInitiator)) {
+        this.#send(JSON.stringify({ t: "err", message: "auth-failed" }));
         this.#fail("Handshake authentication failed (wrong code or man-in-the-middle)");
         return;
       }
@@ -190,19 +261,21 @@ export class E2ESession {
 
   async #markReady() {
     this.#state = "ready";
-    // Always the first encrypted frame of the session: queued before
-    // onReady() so nothing the app sends from that callback can overtake it
-    // (sendFrame chains in call order). v1 peers ignore unknown frame types.
-    void this.sendFrame({ t: "hello", v: this.#version });
-    this.#onReady();
     const pending = this.#outbox;
     this.#outbox = [];
-    for (const f of pending) await this.sendFrame(f);
+    // Always the first encrypted frame of the session, followed by any queued
+    // pre-ready frames, queued before onReady() runs so order is strict FIFO.
+    void this.sendFrame({ t: "hello", v: this.#version });
+    for (const item of pending) void this.sendFrame(item);
+    this.#onReady();
   }
 
   #fail(message: string) {
     if (this.#state !== "failed") {
       this.#state = "failed";
+      const waiters = this.#versionWaiters;
+      this.#versionWaiters = [];
+      for (const w of waiters) w(this.version ?? 1);
       this.#onError(message);
     }
   }

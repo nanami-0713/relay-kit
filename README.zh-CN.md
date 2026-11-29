@@ -119,9 +119,11 @@ CLI 会打印配对码与手机侧连接 URL。另一端用 `packages/client` �
 | `test/watchdog.mjs` | 空闲看门狗收割半死隧道而非挂死请求 |
 | `test/registration.mjs` | 注册密钥：缺失/错误 → 4003 且不抢占、未注册连接无法注入帧、注册超时、单配对手机连接上限 |
 | `test/live-registration.mjs` | 同样的密钥检查，跑在带 key 启动的 relay 上（`test:dev` 在真实 Worker 上跑） |
-| `test/negotiation.mjs` | 版本协商：relay 层 `proto`（含旧 relay/旧 agent）、隧道层 `hello`（v1 ↔ v2 取 1、hello 不交给上层）、`/healthz` |
+| `test/negotiation.mjs` | 版本协商：relay 层 `proto`（含 `RELAY_PROTOCOL=1` 降级开关与旧端兼容）、隧道层 `hello`（v1 ↔ v2 取 1、v2 密文二进制帧）、`/healthz` |
+| `test/v2-streams.mjs` | Tunnel v2 流式传输：3 MiB `Uint8Array` / 2 MiB `ReadableStream` 上传（`HBODY`+`hack`）、`fetchStream()` 按流 `ack` 隔离（零队头阻塞）、`body.cancel()` → `hcancel`、WS 二进制帧、v1 回退 |
+| `test/resume.mjs` | Agent `1006` 断线无感 `resume`（暂存回放）、抢占立即 `1011` 拆毁、主动 `stop()`（`1000`）、宽限期超时、关闭码/reason 消毒 |
 | `test/gcm-stream.mjs` | E2E 帧顺序：重放、乱序、丢帧、伪造帧一律拒绝 |
-| `test/workers.mjs` | **真 Worker** 跑在 `wrangler dev`（miniflare）下：把下面两个 live 测试打到真实 Durable Object 代码上——进 CI |
+| `test/workers.mjs` | **真 Worker** 跑在 `wrangler dev`（miniflare）下：对真实 Durable Object 运行 live 测试、DO `resume`、`live-registration` 以及 close 握手/消毒校验——进 CI |
 | `test/live.mjs` | 同样的 e2e 打真实部署 relay（`--server`，可选 `--proxy`） |
 | `test/live-pending.mjs` | 打真实部署 relay 的 phone-before-agent（跨 isolate 逐出的早帧缓冲） |
 
@@ -130,7 +132,9 @@ CLI 会打印配对码与手机侧连接 URL。另一端用 `packages/client` �
 `*.workers.dev` 直连不通（DNS 污染 / SNI 阻断），agent 内置 `--proxy`（或
 `HTTPS_PROXY` 环境变量）。手机端要长期可靠，建议把托管在同一 CF 账号的
 **自定义域名**绑给 Worker：CF 边缘上的普通自定义域名大陆通常直连可达，手机
-免代理。示例见 `workers/relay/wrangler.toml`。
+免代理。如果桌面端挂了海外代理导致 DO 默认建在远端机房，可在
+`workers/relay/wrangler.toml` 的 `[vars]` 里配可选的 `LOCATION_HINT = "apac"`，
+作为首次创建 DO 房间时的区域偏好提示（Cloudflare 仅尽力满足）。示例见 `workers/relay/wrangler.toml`。
 
 ## 诊断
 
@@ -219,7 +223,7 @@ transcript 绑定、该常量时间的地方常量时间，但**未经形式化�
 - [x] WebSocket Hibernation API 迁移——空闲 pairing 时长 ≈ 0，已在生产验证
 - [x] MIT 协议
 - [x] 已发布 npm：`@hsinsekai-nanami/{core,agent,client}`——编译 ESM + 类型，Node ≥ 18
-- [ ] 请求体分块（目前上传为单帧；见 PROTOCOL.md §6 尺寸限制）
+- [x] Protocol v2：双跳二进制帧（消除双重 Base64 开销）、流式请求体上传（`HBODY`+`hack`，突破 CF 700 KB 上限）、`fetchStream()` 与按流 `ack` 信用流控（消除队头阻塞）、Agent 断线无感 `resume` 与 `LOCATION_HINT`
 - [ ] 配套手机 App（Capacitor 壳 + 隧道上的门户 UI）每天在用这套栈，将另行开源
 
 ### 包的消费方式

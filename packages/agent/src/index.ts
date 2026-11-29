@@ -8,8 +8,18 @@
 
 import WebSocket from "ws";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import { E2E_PATH, E2ESession, RELAY_PROTOCOL_VERSION, deriveRoutingToken, sha256Hex } from "@hsinsekai-nanami/core";
-import type { AgentFrame, ClientFrame } from "@hsinsekai-nanami/core";
+import {
+  BIN,
+  E2E_PATH,
+  RELAY_PROTOCOL_VERSION,
+  decodeBinaryFrame,
+  deriveRoutingToken,
+  encodeBinaryFrame,
+  sanitizeCloseCode,
+  sanitizeCloseReason,
+  sha256Hex,
+} from "@hsinsekai-nanami/core";
+import type { AgentFrame } from "@hsinsekai-nanami/core";
 import { E2EResponder } from "./responder.ts";
 
 export type RelayAgentState = "stopped" | "connecting" | "connected" | "error" | "replaced";
@@ -86,6 +96,10 @@ export interface RelayAgentConfig {
    *  widening interval instead of thrashing. */
   reclaimMs?: number;
   reclaimMaxMs?: number;
+  /** Grace window (ms) to keep active E2E sessions alive across unexpected
+   *  agent disconnects so they resume seamlessly when reconnected. 0 disables
+   *  resume. Default: 30000. */
+  resumeGraceMs?: number;
   onStateChange?: (status: RelayAgentStatus) => void;
   /** Connection diagnostics (connect/connected/disconnect/replaced/heartbeat-missed).
    *  Fires regardless of `quiet`. */
@@ -113,6 +127,8 @@ const DEFAULT_RECLAIM_MAX_MS = 10 * 60_000;
 // a registration that held this long counts as stable: the next takeover is a
 // fresh event, so the reclaim backoff starts over instead of growing forever
 const RECLAIM_STABLE_MS = 60_000;
+const DEFAULT_RESUME_GRACE_MS = 30_000;
+const PARK_OUTBOX_MAX = 4 * 1024 * 1024;
 
 function fmtDuration(ms: number): string {
   if (ms < 1_000) return `${ms} ms`;
@@ -140,14 +156,17 @@ export class RelayAgent {
   #heartbeatTimer: NodeJS.Timeout | null = null;
   #reclaimTimer: NodeJS.Timeout | null = null;
   #reclaimDelay = 0;
+  #resumeTimer: NodeJS.Timeout | null = null;
   #relayProtocol: number | null = null;
   #httpAborts = new Map<string, AbortController>();
   #localSockets = new Map<string, WebSocket>();
   #responders = new Map<string, E2EResponder>();
+  #parkedOutbox = new Map<string, { bytes: number; items: (string | Uint8Array)[] }>();
   #attempt = 0; // 1-based; reset after a successful connect and on explicit reconnect()
   #connectStartedAt: number | null = null;
   #lastWsError: string | null = null; // transport error message from the socket that just died
   #lastErrCode: string | null = null; // Node errno (ECONNREFUSED, …) behind it
+  #dec = new TextDecoder("utf-8", { ignoreBOM: true });
 
   constructor(config: RelayAgentConfig) {
     this.#config = config;
@@ -229,7 +248,7 @@ export class RelayAgent {
         old.close(1000, "Reconnecting");
       } catch {}
     }
-    this.#teardownTunnels();
+    this.#teardownTunnels(true);
     this.#connectedAt = null;
     void this.#connect();
   }
@@ -239,7 +258,7 @@ export class RelayAgent {
     this.#stopHeartbeat();
     if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer), (this.#reconnectTimer = null);
     if (this.#reclaimTimer) clearTimeout(this.#reclaimTimer), (this.#reclaimTimer = null);
-    this.#teardownTunnels();
+    this.#teardownTunnels(true);
     if (this.#ws) {
       try {
         this.#ws.close(1000, "Relay disabled");
@@ -279,15 +298,35 @@ export class RelayAgent {
     ws.on("open", () => {
       this.#startHeartbeat(ws);
       const key = this.#config.registrationKey;
+      const grace = this.#config.resumeGraceMs ?? DEFAULT_RESUME_GRACE_MS;
+      const resume = grace > 0 ? [...this.#responders.keys()] : undefined;
       this.#send({
         t: "register",
         tokenHash,
         name: this.#config.deviceName || "relay-agent",
         proto: RELAY_PROTOCOL_VERSION,
         ...(key ? { key } : {}),
+        ...(resume ? { resume } : {}),
       });
     });
-    ws.on("message", (data) => {
+    ws.on("message", (data, isBinary) => {
+      if (isBinary) {
+        if ((this.#relayProtocol ?? 1) < 2) return;
+        const view = Buffer.isBuffer(data) ? data : new Uint8Array(data instanceof ArrayBuffer ? data : Buffer.concat(data));
+        const frame = decodeBinaryFrame(view);
+        if (!frame || (frame.kind !== BIN.WBIN && frame.kind !== BIN.WTEXT)) return;
+        const responder = this.#responders.get(frame.id);
+        if (responder) {
+          if (frame.kind === BIN.WTEXT) void responder.onMessage(this.#dec.decode(frame.data));
+          else void responder.onMessage(new Uint8Array(frame.data));
+          return;
+        }
+        const local = this.#localSockets.get(frame.id);
+        if (!local || local.readyState !== WebSocket.OPEN) return;
+        if (frame.kind === BIN.WTEXT) local.send(this.#dec.decode(frame.data));
+        else local.send(Buffer.from(frame.data));
+        return;
+      }
       let frame: any;
       try {
         frame = JSON.parse(data.toString());
@@ -349,7 +388,7 @@ export class RelayAgent {
 
   #onReplaced() {
     const hint = "another agent took over this pairing — call reconnect() to reclaim it";
-    this.#teardownTunnels();
+    this.#teardownTunnels(true);
     const lastedMs = this.#connectedAt ? Date.now() - this.#connectedAt : null;
     this.#connectedAt = null;
     this.#diag({ type: "replaced", hint, lastedMs });
@@ -378,7 +417,7 @@ export class RelayAgent {
   // can only fail again (and hammer the relay), so park in "error" until the
   // user fixes the key and calls reconnect().
   #onRejected(reason: string | null) {
-    this.#teardownTunnels();
+    this.#teardownTunnels(true);
     const lastedMs = this.#connectedAt ? Date.now() - this.#connectedAt : null;
     this.#connectedAt = null;
     const error = `Relay rejected the registration key${reason ? ` (${reason})` : ""}`;
@@ -400,7 +439,16 @@ export class RelayAgent {
     error: string | null,
     close: { code: number; reason: string | null; errCode: string | null } | null = null,
   ) {
-    this.#teardownTunnels();
+    const grace = this.#config.resumeGraceMs ?? DEFAULT_RESUME_GRACE_MS;
+    const canResume = !this.#stopped && grace > 0 && this.#responders.size > 0 && close?.code !== 1000;
+    this.#teardownTunnels(!canResume);
+    if (canResume && !this.#resumeTimer) {
+      this.#resumeTimer = setTimeout(() => {
+        this.#resumeTimer = null;
+        this.#destroyResponders();
+      }, grace);
+      this.#resumeTimer.unref?.();
+    }
     const lastedMs = this.#connectedAt ? Date.now() - this.#connectedAt : null;
     this.#connectedAt = null;
     if (error) {
@@ -429,7 +477,14 @@ export class RelayAgent {
     this.#reconnectDelay = Math.min(2 * this.#reconnectDelay, MAX_RECONNECT_MS);
   }
 
-  #teardownTunnels() {
+  #destroyResponders() {
+    if (this.#resumeTimer) clearTimeout(this.#resumeTimer), (this.#resumeTimer = null);
+    for (const r of this.#responders.values()) r.destroy();
+    this.#responders.clear();
+    this.#parkedOutbox.clear();
+  }
+
+  #teardownTunnels(dropResponders = true) {
     this.#relayProtocol = null;
     for (const a of this.#httpAborts.values()) a.abort();
     this.#httpAborts.clear();
@@ -439,12 +494,21 @@ export class RelayAgent {
       } catch {}
     }
     this.#localSockets.clear();
-    for (const r of this.#responders.values()) r.destroy();
-    this.#responders.clear();
+    if (dropResponders) this.#destroyResponders();
   }
 
   #send(frame: AgentFrame | { t: string; [k: string]: unknown }) {
     if (this.#ws && this.#ws.readyState === WebSocket.OPEN) this.#ws.send(JSON.stringify(frame));
+  }
+
+  #sendTunnel(id: string, data: string | Uint8Array) {
+    if (!this.#ws || this.#ws.readyState !== WebSocket.OPEN) return;
+    const isText = typeof data === "string";
+    if ((this.#relayProtocol ?? 1) >= 2) {
+      this.#ws.send(encodeBinaryFrame(isText ? BIN.WTEXT : BIN.WBIN, id, data));
+    } else {
+      this.#send(isText ? { t: "wmsg", id, s: data } : { t: "wmsg", id, b: Buffer.from(data).toString("base64") });
+    }
   }
 
   async #waitForDrain() {
@@ -456,9 +520,38 @@ export class RelayAgent {
   #handleFrame(frame: any) {
     switch (frame.t) {
       case "registered": {
+        if (this.#resumeTimer) clearTimeout(this.#resumeTimer), (this.#resumeTimer = null);
         // No `proto` in the reply = a relay that predates negotiation: v1.
         const p = Number(frame.proto);
         this.#relayProtocol = Number.isInteger(p) && p >= 1 ? Math.min(p, RELAY_PROTOCOL_VERSION) : 1;
+
+        if (Array.isArray(frame.resumed)) {
+          const kept = new Set<string>(frame.resumed.map((x: unknown) => String(x)));
+          for (const [id, responder] of [...this.#responders]) {
+            if (!kept.has(id)) {
+              this.#responders.delete(id);
+              this.#parkedOutbox.delete(id);
+              responder.destroy();
+            }
+          }
+          for (const id of kept) {
+            if (!this.#responders.has(id)) {
+              // Local resume grace expired after `register` was sent: close the
+              // orphaned tunnel on the relay instead of leaving it open.
+              this.#parkedOutbox.delete(id);
+              this.#send({ t: "wclose", id, code: 4002, reason: "E2E session expired" });
+              continue;
+            }
+            const parked = this.#parkedOutbox.get(id);
+            this.#parkedOutbox.delete(id);
+            if (parked) {
+              for (const item of parked.items) this.#sendTunnel(id, item);
+            }
+          }
+        } else if (this.#responders.size > 0) {
+          this.#destroyResponders();
+        }
+
         this.#lastError = null;
         this.#connectedAt = Date.now();
         this.#setState("connected");
@@ -513,6 +606,7 @@ export class RelayAgent {
         const responder = this.#responders.get(id);
         if (responder) {
           this.#responders.delete(id);
+          this.#parkedOutbox.delete(id);
           responder.destroy();
           return;
         }
@@ -520,7 +614,7 @@ export class RelayAgent {
         if (!local) return;
         this.#localSockets.delete(id);
         try {
-          local.close();
+          local.close(sanitizeCloseCode(frame.code), sanitizeCloseReason(frame.reason));
         } catch {}
         break;
       }
@@ -531,11 +625,39 @@ export class RelayAgent {
     const responder = new E2EResponder({
       code: this.#config.code,
       localPort: this.#config.localPort,
+      waitForDrain: () => this.#waitForDrain(),
       send: (data) => {
-        if (typeof data === "string") this.#send({ t: "wmsg", id, s: data });
-        else this.#send({ t: "wmsg", id, b: Buffer.from(data).toString("base64") });
+        // Wait for `registered` (and `parkedOutbox` flush) before sending
+        // directly on a freshly opened WS, otherwise new frames can overtake
+        // parked ones and break E2E counter ordering.
+        if (
+          this.#state === "connected" &&
+          this.#ws &&
+          this.#ws.readyState === WebSocket.OPEN &&
+          !this.#parkedOutbox.has(id)
+        ) {
+          this.#sendTunnel(id, data);
+          return;
+        }
+        if (!this.#responders.has(id)) return;
+        let parked = this.#parkedOutbox.get(id);
+        if (!parked) this.#parkedOutbox.set(id, (parked = { bytes: 0, items: [] }));
+        const len = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+        if (parked.bytes + len > PARK_OUTBOX_MAX) {
+          this.#parkedOutbox.delete(id);
+          this.#responders.delete(id);
+          responder.destroy();
+          return;
+        }
+        parked.bytes += len;
+        parked.items.push(typeof data === "string" ? data : new Uint8Array(data));
       },
-      onError: (e) => console.error("[RelayAgent] E2E tunnel error:", e),
+      onError: (e) => {
+        if (!this.#config.quiet) console.error("[RelayAgent] E2E tunnel error:", e);
+        this.#responders.delete(id);
+        this.#parkedOutbox.delete(id);
+        this.#send({ t: "wclose", id, code: 4002, reason: "E2E session error" });
+      },
     });
     this.#responders.set(id, responder);
     this.#send({ t: "wopened", id });
@@ -609,15 +731,15 @@ export class RelayAgent {
     ws.on("message", (data: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
       if (isBinary) {
         const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as any);
-        this.#send({ t: "wmsg", id, b: buf.toString("base64") });
+        this.#sendTunnel(id, buf);
       } else {
-        this.#send({ t: "wmsg", id, s: data.toString() });
+        this.#sendTunnel(id, data.toString());
       }
     });
     ws.on("close", (code: number, reason: Buffer) => {
       if (this.#localSockets.has(id)) {
         this.#localSockets.delete(id);
-        this.#send({ t: "wclose", id, code, reason: reason?.toString() });
+        this.#send({ t: "wclose", id, code: sanitizeCloseCode(code), reason: sanitizeCloseReason(reason?.toString()) });
       }
     });
     ws.on("error", (e: Error) => {

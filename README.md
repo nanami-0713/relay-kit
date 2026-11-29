@@ -133,9 +133,11 @@ gateway API behind a local dashboard, a dev server, anything.
 | `test/watchdog.mjs` | Idle watchdog reaps half-dead tunnels instead of hanging requests |
 | `test/registration.mjs` | Registration key: missing/wrong key → 4003 without preempting, no frame injection from unregistered sockets, register timeout, per-pairing phone cap |
 | `test/live-registration.mjs` | The same key checks against a relay started with a key (`test:dev` runs it on the real Worker) |
-| `test/negotiation.mjs` | Version negotiation: relay `proto` (incl. legacy relays/agents), tunnel `hello` (v1 ↔ v2 settles on 1, hello never reaches the app), `/healthz` |
+| `test/negotiation.mjs` | Version negotiation: relay `proto` (incl. `RELAY_PROTOCOL=1` cap & legacy relays), tunnel `hello` (v1 ↔ v2 settles on 1, v2 passes encrypted binary frames), `/healthz` |
+| `test/v2-streams.mjs` | Tunnel v2 streaming: 3 MiB `Uint8Array` & 2 MiB `ReadableStream` uploads (`HBODY`+`hack`), `fetchStream()` per-stream `ack` isolation (zero HoL blocking), `body.cancel()` → `hcancel`, WS binary frames, v1 fallback |
+| `test/resume.mjs` | Agent `resume` across unexpected `1006` drops (parked traffic replay), preemption `1011` teardown, intentional `stop()` (`1000`), grace expiry, close code/reason sanitization |
 | `test/gcm-stream.mjs` | E2E frame ordering: replayed, reordered, dropped and forged frames are all rejected |
-| `test/workers.mjs` | **The real Worker** under `wrangler dev` (miniflare): runs the two live tests below against the actual Durable Object code — in CI |
+| `test/workers.mjs` | **The real Worker** under `wrangler dev` (miniflare): runs the live tests, DO `resume`, `live-registration`, and close handshake/sanitization checks against the actual Durable Object code — in CI |
 | `test/live.mjs` | The same e2e against a deployed relay (`--server`, optional `--proxy`) |
 | `test/live-pending.mjs` | Phone-before-agent against a deployed relay — early-frame buffering across isolate eviction |
 
@@ -145,7 +147,10 @@ gateway API behind a local dashboard, a dev server, anything.
 `--proxy` (or the `HTTPS_PROXY` env var). For long-term phone use, bind a
 **custom domain** hosted on the same Cloudflare account to the Worker: a plain
 custom domain on the CF edge is usually directly reachable, so the phone needs
-no proxy at all. See the commented example in `workers/relay/wrangler.toml`.
+no proxy at all. When your desktop connects through a distant overseas proxy,
+set optional `LOCATION_HINT` (e.g. `"apac"`) in `wrangler.toml` `[vars]` as a
+best-effort region hint when new Durable Objects are first created near your phone. See the commented example in
+`workers/relay/wrangler.toml`.
 
 ## Diagnostics
 
@@ -247,7 +252,7 @@ Report vulnerabilities via [SECURITY.md](SECURITY.md).
 - [x] WebSocket Hibernation API migration — idle pairings cost ≈ zero DO duration, verified in production
 - [x] MIT licensed
 - [x] Published to npm as `@hsinsekai-nanami/{core,agent,client}` — compiled ESM + types, Node ≥ 18
-- [ ] Request-body chunking (uploads are single-frame today; see PROTOCOL.md §6 limits)
+- [x] Protocol v2: relay & E2E binary framing (zero double-base64 tax), streamed uploads (`HBODY`+`hack`, multi-MB over CF Workers), `fetchStream()` + per-stream `ack` flow control (no HoL blocking), seamless agent `resume` across drops, and `LOCATION_HINT`
 - [ ] A companion mobile app (Capacitor shell + portal UI over the tunnel) exercises this stack daily and will be open-sourced separately
 
 ### Consuming the packages
