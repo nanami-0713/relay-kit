@@ -90,6 +90,18 @@ No build step, no config to fill in, no database to create — the Worker is the
 entire server, and a 24/7 agent plus occasional phone use fits in the free
 tier. `wrangler.toml` carries a commented example for binding a custom domain.
 
+**Keep strangers off your relay (optional, recommended for a public URL):**
+set a registration key, and only agents that present it can register:
+
+```bash
+npx wrangler secret put RELAY_REGISTRATION_KEY      # in workers/relay
+relay-agent --server https://<relay> --port 3425 --key <the same key>   # or RELAY_REGISTRATION_KEY=…
+```
+
+A wrong or missing key gets close `4003` (the agent stops retrying), and a
+rejected register can't kick the real agent off its pairing. Without the
+secret the relay stays open, as before.
+
 **Even lazier path:** open this repo in your coding agent (Claude Code,
 Cursor, …) and say "deploy my relay" — [`AGENTS.md`](AGENTS.md) teaches it
 the whole path, including verification. You bring the Cloudflare account and
@@ -117,6 +129,8 @@ gateway API behind a local dashboard, a dev server, anything.
 | `test/phone-before-agent.mjs` | Client arrives before the agent — early frames buffer and replay |
 | `test/close-pending.mjs` | Teardown of a pending (not-yet-paired) client |
 | `test/watchdog.mjs` | Idle watchdog reaps half-dead tunnels instead of hanging requests |
+| `test/registration.mjs` | Registration key: missing/wrong key → 4003 without preempting, no frame injection from unregistered sockets, register timeout, per-pairing phone cap |
+| `test/live-registration.mjs` | The same key checks against a relay started with a key (`test:dev` runs it on the real Worker) |
 | `test/gcm-stream.mjs` | E2E frame ordering: replayed, reordered, dropped and forged frames are all rejected |
 | `test/workers.mjs` | **The real Worker** under `wrangler dev` (miniflare): runs the two live tests below against the actual Durable Object code — in CI |
 | `test/live.mjs` | The same e2e against a deployed relay (`--server`, optional `--proxy`) |
@@ -186,10 +200,11 @@ counter (PROTOCOL.md §2.3).
   `sha256(routingToken)`; without the code you can't find a room, and even a
   leaked routing token only enables DoS (e.g. registering a rogue agent to
   occupy the pairing slot — preemption means newest wins), never decryption.
+  Set `RELAY_REGISTRATION_KEY` and that rogue agent can't register at all.
   Treat the phone-side connect URL as semi-secret anyway.
-- **No rate limiting or abuse controls ship in the box** — a public relay is
-  open to room-creation spam; front it with Cloudflare WAF rules if you run it
-  for others.
+- **No rate limiting ships in the box** — without a registration key a public
+  relay is open to room-creation spam. The key keeps unknown agents out; for
+  anything beyond that, front it with Cloudflare WAF rules.
 
 **Pairing code properties:** the 256-bit code is the full authority (routing +
 PAKE). Compromise of the code enables future MITM — rotate the pairing (new

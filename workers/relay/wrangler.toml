@@ -11,6 +11,9 @@ compatibility_date = "2025-09-01"
 #   { pattern = "relay.example.com", custom_domain = true }
 # ]
 
+# Optional registration key: only agents presenting it may register (PROTOCOL.md §3).
+# Set it as a secret, not here:  npx wrangler secret put RELAY_REGISTRATION_KEY
+
 [durable_objects]
 bindings = [
   { name = "RELAY_ROOM", class_name = "RelayRoom" }

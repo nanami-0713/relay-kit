@@ -79,6 +79,17 @@ npx wrangler deploy    # 默认 workers.dev 子域
 7×24 挂 agent + 偶尔手机访问落在免费额度内。给 Worker 绑自定义域名的方法
 见 `wrangler.toml` 里的注释示例。
 
+**不让陌生人用你的 relay（可选，公开 URL 时推荐）**：设一个注册密钥，只有带着它的
+agent 才能注册：
+
+```bash
+npx wrangler secret put RELAY_REGISTRATION_KEY      # 在 workers/relay 下
+relay-agent --server https://<relay> --port 3425 --key <同一个 key>   # 或 RELAY_REGISTRATION_KEY=…
+```
+
+key 缺失或错误会被以 `4003` 关闭（agent 不再重试），被拒的注册也踢不掉正在用的
+agent。不设这个 secret 时 relay 保持开放，与旧版一致。
+
 **更懒的路子**：把本仓库丢给你的 coding agent（Claude Code、Cursor……），
 说一句"帮我部署 relay"——[`AGENTS.md`](AGENTS.md) 里教了它完整路径和验证
 方法。你只需要出一个 Cloudflare 账号 + 点一次浏览器授权。
@@ -104,6 +115,8 @@ CLI 会打印配对码与手机侧连接 URL。另一端用 `packages/client` �
 | `test/phone-before-agent.mjs` | client 先于 agent 到达——早帧缓冲与回放 |
 | `test/close-pending.mjs` | 未配对 client 的拆除路径 |
 | `test/watchdog.mjs` | 空闲看门狗收割半死隧道而非挂死请求 |
+| `test/registration.mjs` | 注册密钥：缺失/错误 → 4003 且不抢占、未注册连接无法注入帧、注册超时、单配对手机连接上限 |
+| `test/live-registration.mjs` | 同样的密钥检查，跑在带 key 启动的 relay 上（`test:dev` 在真实 Worker 上跑） |
 | `test/gcm-stream.mjs` | E2E 帧顺序：重放、乱序、丢帧、伪造帧一律拒绝 |
 | `test/workers.mjs` | **真 Worker** 跑在 `wrangler dev`（miniflare）下：把下面两个 live 测试打到真实 Durable Object 代码上——进 CI |
 | `test/live.mjs` | 同样的 e2e 打真实部署 relay（`--server`，可选 `--proxy`） |
@@ -164,9 +177,10 @@ counter 校验拒绝——它只接受恰好下一个 counter（PROTOCOL.md §2.
 - **房间枚举很难，但那不是重点**——房间按 `sha256(routingToken)` 定键；没有
   code 找不到房间。即使 routingToken 泄露（等于看到手机侧连接 URL），能做的
  也只有 DoS（如注册假 agent 抢占配对位——抢占语义是新者胜），永远解不了密。
+  设置 `RELAY_REGISTRATION_KEY` 后，这种假 agent 根本注册不上。
   不过连接 URL 还是当半秘密对待为好。
-- **不内置限流与滥用防护**——公开运营的 relay 会被刷房间；为他人运营时请前置
-  Cloudflare WAF 规则。
+- **不内置限流**——不设注册密钥时，公开运营的 relay 会被刷房间。密钥能挡住陌生
+  agent；更进一步的防护请前置 Cloudflare WAF 规则。
 
 **配对码的性质**：256-bit code 即全部权限（路由 + PAKE）。code 泄露意味着此后
 可被 MITM——有疑虑就换新配对码。每个会话用一次性 ECDH 密钥，code 泄露后**过去**

@@ -34,6 +34,10 @@ function classifyDisconnect(code: number | null, errCode: string | null, error: 
       return "TLS handshake failed — TLS-intercepting middlebox or wrong scheme";
     case 4000:
       return "another agent took this pairing — reconnect() to reclaim it";
+    case 4003:
+      return "relay rejected the registration key — set the right one (--key / RELAY_REGISTRATION_KEY); not retrying";
+    case 1008:
+      return "relay closed the socket for a policy violation (e.g. no register in time)";
     case 1011:
       return "relay internal error";
   }
@@ -66,6 +70,11 @@ export interface RelayAgentConfig {
   code: string;
   localPort: number;
   deviceName?: string;
+  /** Shared registration key, when the relay requires one
+   *  (`RELAY_REGISTRATION_KEY` on the server; PROTOCOL.md §3). Sent as
+   *  `key` in `register`. A relay that rejects it closes with 4003, which is
+   *  final: the agent parks in "error" instead of retrying. */
+  registrationKey?: string;
   /** HTTP(S) proxy for reaching the relay, e.g. http://127.0.0.1:7897 — needed
    *  where *.workers.dev is unreachable directly. Falls back to env proxy vars. */
   proxy?: string;
@@ -264,7 +273,8 @@ export class RelayAgent {
     this.#ws = ws;
     ws.on("open", () => {
       this.#startHeartbeat(ws);
-      this.#send({ t: "register", tokenHash, name: this.#config.deviceName || "relay-agent" });
+      const key = this.#config.registrationKey;
+      this.#send({ t: "register", tokenHash, name: this.#config.deviceName || "relay-agent", ...(key ? { key } : {}) });
     });
     ws.on("message", (data) => {
       let frame: any;
@@ -281,6 +291,10 @@ export class RelayAgent {
       this.#stopHeartbeat();
       if (code === 4000) {
         this.#onReplaced();
+        return;
+      }
+      if (code === 4003) {
+        this.#onRejected(reason?.length ? reason.toString() : null);
         return;
       }
       // a transport error (ECONNREFUSED, TLS, …) says more than the bare 1006
@@ -347,6 +361,28 @@ export class RelayAgent {
     }
     this.#lastError = "Another agent took over this pairing";
     this.#setState("replaced");
+  }
+
+  // 4003: the relay refused our registration key. Retrying with the same key
+  // can only fail again (and hammer the relay), so park in "error" until the
+  // user fixes the key and calls reconnect().
+  #onRejected(reason: string | null) {
+    this.#teardownTunnels();
+    const lastedMs = this.#connectedAt ? Date.now() - this.#connectedAt : null;
+    this.#connectedAt = null;
+    const error = `Relay rejected the registration key${reason ? ` (${reason})` : ""}`;
+    this.#lastError = error;
+    this.#diag({
+      type: "disconnect",
+      code: 4003,
+      reason,
+      error,
+      hint: classifyDisconnect(4003, null, error),
+      lastedMs,
+      nextRetryMs: null,
+      attempt: this.#attempt,
+    });
+    this.#setState(this.#stopped ? "stopped" : "error");
   }
 
   #onDisconnect(

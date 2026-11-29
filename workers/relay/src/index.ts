@@ -13,6 +13,10 @@
 
 export interface Env {
   RELAY_ROOM: DurableObjectNamespace;
+  /** Optional shared secret (`wrangler secret put RELAY_REGISTRATION_KEY`).
+   *  When set, an agent's `register` must carry it as `key` (PROTOCOL.md §3);
+   *  unset = open relay, as before. */
+  RELAY_REGISTRATION_KEY?: string;
 }
 
 const encoder = new TextEncoder();
@@ -20,6 +24,21 @@ const encoder = new TextEncoder();
 async function sha256Hex(s: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(s));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Constant-time key check. Hashing first makes both sides the same length,
+// so neither the comparison nor an early length mismatch leaks anything.
+async function keyMatches(given: unknown, expected: string): Promise<boolean> {
+  if (typeof given !== "string") return false;
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(given)),
+    crypto.subtle.digest("SHA-256", encoder.encode(expected)),
+  ]);
+  const x = new Uint8Array(a);
+  const y = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
 }
 
 function b64ToArrayBuffer(b64: string): ArrayBuffer {
@@ -37,6 +56,12 @@ function abToB64(buf: ArrayBuffer): string {
 }
 
 const NO_AGENT_TIMEOUT_MS = 60_000;
+// An agent socket must send `register` this soon after connecting (an
+// honest agent sends it on open). Bounds sockets that never authenticate.
+const REGISTER_TIMEOUT_MS = 10_000;
+// Concurrent phone sockets per pairing. Every phone that gets a tunnel makes
+// the agent spin up an E2E responder; a legit pairing uses a handful.
+const MAX_PHONES_PER_ROOM = 256;
 // A pending phone's buffered frames live at this storage key. Early frames
 // are the E2E handshake (3 tiny JSON messages, <1 KB total), so these caps
 // are ~64x headroom for a legit client — and a hard ceiling for a hostile
@@ -48,10 +73,12 @@ const EARLY_MAX_BYTES = 64 * 1024;
 
 // Attachments (<= ~100B, well under the 2KiB cap). `reg` marks the one
 // registered agent; `id` marks a phone whose tunnel the agent accepted
-// (wopen sent); `deadline` is a pending phone's give-up time.
+// (wopen sent); `deadline` is a pending phone's give-up time, or an
+// unregistered agent's registration deadline.
 interface AgentAtt {
   role: "agent";
   reg: boolean;
+  deadline?: number | null;
 }
 interface PhoneAtt {
   role: "phone";
@@ -89,22 +116,28 @@ export default {
 
 export class RelayRoom implements DurableObject {
   #state: DurableObjectState;
+  #env: Env;
   // tunnel id -> phone ws. Pure cache of the phone attachments (which are
   // the source of truth); rebuilt by scanning on a miss.
   #phones = new Map<string, WebSocket>();
 
-  constructor(state: DurableObjectState, _env: Env) {
+  constructor(state: DurableObjectState, env: Env) {
     this.#state = state;
+    this.#env = env;
   }
 
   async fetch(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/c/") && this.#state.getWebSockets("phone").length >= MAX_PHONES_PER_ROOM) {
+      return new Response("too many connections for this pairing", { status: 503 });
+    }
     const [client, server] = Object.values(new WebSocketPair());
     if (url.pathname === "/agent") {
       // Registered only on the "register" frame, not on connect.
-      server.serializeAttachment({ role: "agent", reg: false } as AgentAtt);
+      server.serializeAttachment({ role: "agent", reg: false, deadline: Date.now() + REGISTER_TIMEOUT_MS } as AgentAtt);
       this.#state.acceptWebSocket(server, ["agent"]);
+      await this.#armAlarm();
     } else if (url.pathname.startsWith("/c/")) {
       // Decide the phone's fate synchronously — no awaits before the
       // attachment is in place, so the first frame can never race it.
@@ -126,7 +159,7 @@ export class RelayRoom implements DurableObject {
           this.#phones.set(att.id, server);
         }
       } else {
-        await this.#armPendingAlarm();
+        await this.#armAlarm();
       }
     } else {
       return new Response("not found", { status: 404 });
@@ -179,8 +212,23 @@ export class RelayRoom implements DurableObject {
     } catch {
       return;
     }
+    // Only the registered agent may drive tunnels. Without this, any socket
+    // on /agent?th=… — unregistered, or a demoted one still closing — could
+    // inject wmsg/wclose into the pairing's phone sockets.
+    const reg = (ws.deserializeAttachment() as AgentAtt | undefined)?.reg === true;
+    if (msg.t !== "register" && !reg) return;
     switch (msg.t) {
       case "register": {
+        // Check the key before touching the current agent: an unauthorized
+        // register must not be able to preempt (4000) the real one.
+        const expected = this.#env.RELAY_REGISTRATION_KEY;
+        if (expected && !(await keyMatches(msg.key, expected))) {
+          this.#send(ws, JSON.stringify({ t: "error", message: "Invalid registration key" }));
+          try {
+            ws.close(4003, "Invalid registration key");
+          } catch {}
+          return;
+        }
         // Same pairing, second agent: the newcomer wins, the old one gets
         // 4000. Demote first so the loser's own close handler is a no-op.
         for (const other of this.#state.getWebSockets("agent")) {
@@ -190,7 +238,7 @@ export class RelayRoom implements DurableObject {
             other.close(4000, "Another agent took over this pairing");
           } catch {}
         }
-        ws.serializeAttachment({ role: "agent", reg: true } as AgentAtt);
+        ws.serializeAttachment({ role: "agent", reg: true, deadline: null } as AgentAtt);
         this.#send(ws, JSON.stringify({ t: "registered" }));
         for (const p of this.#state.getWebSockets("phone")) {
           const pa = p.deserializeAttachment() as PhoneAtt | undefined;
@@ -260,12 +308,22 @@ export class RelayRoom implements DurableObject {
       att.deadline = Date.now() + NO_AGENT_TIMEOUT_MS;
       ws.serializeAttachment(att);
     }
-    await this.#armPendingAlarm();
+    await this.#armAlarm();
   }
 
-  // Give up on pending phones whose agent never came.
+  // Give up on pending phones whose agent never came, and on agent sockets
+  // that never registered.
   async alarm(): Promise<void> {
     const now = Date.now();
+    for (const ws of this.#state.getWebSockets("agent")) {
+      const att = ws.deserializeAttachment() as AgentAtt | undefined;
+      if (!att || att.reg || att.deadline == null || now < att.deadline) continue;
+      att.deadline = null;
+      ws.serializeAttachment(att);
+      try {
+        ws.close(1008, "register timeout");
+      } catch {}
+    }
     for (const ws of this.#state.getWebSockets("phone")) {
       const att = ws.deserializeAttachment() as PhoneAtt | undefined;
       if (!att || att.id || att.deadline === null || now < att.deadline) continue;
@@ -273,7 +331,7 @@ export class RelayRoom implements DurableObject {
         ws.close(4404, "No agent connected for this pairing");
       } catch {}
     }
-    await this.#armPendingAlarm();
+    await this.#armAlarm();
   }
 
   // Assign a tunnel id to a pending phone, tell the agent (wopen), then
@@ -306,10 +364,14 @@ export class RelayRoom implements DurableObject {
     return id;
   }
 
-  // Earliest deadline among still-pending phones; setAlarm replaces the
-  // current alarm, so always set the minimum.
-  async #armPendingAlarm(): Promise<void> {
+  // Earliest deadline among still-pending phones and unregistered agents;
+  // setAlarm replaces the current alarm, so always set the minimum.
+  async #armAlarm(): Promise<void> {
     let next: number | null = null;
+    for (const ws of this.#state.getWebSockets("agent")) {
+      const att = ws.deserializeAttachment() as AgentAtt | undefined;
+      if (att && !att.reg && att.deadline != null) next = next === null ? att.deadline : Math.min(next, att.deadline);
+    }
     for (const ws of this.#state.getWebSockets("phone")) {
       const att = ws.deserializeAttachment() as PhoneAtt | undefined;
       if (att && !att.id && att.deadline !== null) next = next === null ? att.deadline : Math.min(next, att.deadline);

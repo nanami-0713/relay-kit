@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Optional registration key.** Set `RELAY_REGISTRATION_KEY` on the relay
+  (`wrangler secret put`, or env / `startRelayServer(port, { registrationKey })`
+  for the Node relay) and `register` must carry it as `key`; otherwise
+  `{t:"error"}` + close `4003`. The check runs *before* preemption, so a
+  rejected register can't kick the real agent. `RelayAgent({ registrationKey })`
+  / `relay-agent --key` (or `RELAY_REGISTRATION_KEY`) sends it; on `4003` the
+  agent parks in `error` instead of retrying. Unset = open relay, as before.
+- **Relay hardening (both servers):** frames from an agent socket that isn't
+  the registered one (unregistered, or replaced and still closing) are
+  dropped — previously any socket on `/agent?th=…` could inject
+  `wmsg`/`wclose` into the pairing's phone tunnels. Agents must register
+  within 10 s (else close `1008`), and a pairing holds at most 256 phone
+  sockets (beyond that the upgrade gets HTTP 503).
+- PROTOCOL.md §3/§9, README, SECURITY.md, AGENTS.md updated. New tests:
+  `test/registration.mjs` (`npm run test:registration`) and
+  `test/live-registration.mjs`, which `test:dev` runs against a second
+  `wrangler dev` started with a key.
+
 - **E2E: dropped frames are now detected (security fix).** `GcmStream.open`
   used to reject only `counter <= highest seen`, which stops replays but
   lets a relay silently delete any frame in between — e.g. one `hchunk`,

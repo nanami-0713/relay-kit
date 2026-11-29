@@ -24,7 +24,10 @@ The user wants their own relay on their own Cloudflare account.
 4. Verify: `curl <url>/` returns `404 not found` → the worker is alive
    (it only speaks `/agent` and `/c/<token>/__alma_e2e__`; a 404 on `/` is
    the health signal)
-5. Optional smoke: start an agent with
+5. Optional, recommended when the URL is public: ask the user whether to
+   gate registration, then `npx wrangler secret put RELAY_REGISTRATION_KEY`
+   (agents must then pass `--key` / `RELAY_REGISTRATION_KEY`)
+6. Optional smoke: start an agent with
    `npx -p @hsinsekai-nanami/agent relay-agent --server <url> --port <port>`
    (omit `--code` to mint a fresh pairing code — printed once, with the
    phone-side connect path)

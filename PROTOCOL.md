@@ -96,7 +96,20 @@ server 回复：
 本 kit 的 `RelayAgent` 另提供**可选的自动回收**（`reclaimMs`，默认关闭，语义仍是上句）：被抢占后延迟重新注册抢回配对——适合无人值守的常驻部署；连续被顶（注册存活 < 60s）按 ×2 退避到上限，稳定注册（≥ 60s）后退避复位。两个都开自动回收的常驻 agent 会以递增间隔互换配对而不是震荡风暴。
 
 服务器**以连接 URL 的 `th` 查询参数定位房间**；`register` 帧内的 `tokenHash` /
-`name` / `key` 字段对通用服务器是保留字段，可忽略（本 kit 的两种服务器实现均忽略）。
+`name` 字段对通用服务器是保留字段，可忽略（本 kit 的两种服务器实现均忽略）。
+
+**注册密钥（可选）**：服务器配置了 `RELAY_REGISTRATION_KEY` 时，`register` 必须带
+`key` 且与之相等（常量时间比较），否则服务器回 `{"t":"error","message":"Invalid registration key"}`
+并以 **`4003`** 关闭。**校验先于抢占**：被拒的 `register` 不会踢掉当前 agent。agent
+收到 4003 进入 `error` 态且**不自动重连**（同一个 key 重试只会再被拒）。未配置时
+`key` 被忽略，行为与旧版一致（开放 relay）。
+
+服务器侧约束（两种实现一致）：
+- 只有**已注册**的 agent 连接的帧会被处理；未注册或已被抢占（正在关闭）的连接发来的
+  `wmsg` / `wclose` 一律丢弃——否则任何连上 `/agent?th=…` 的 socket 都能往该配对的
+  手机隧道里注入帧。
+- agent 连接后须在 **10s** 内发 `register`，否则以 **`1008`** 关闭。
+- 每个配对最多 **256** 条并发手机连接，超出的 WebSocket 升级直接回 HTTP **503**。
 
 心跳：agent 每 15s `ws.ping()`，一个周期无 `pong` → `terminate()` 并按退避重连（1s 起、翻倍、上限 30s；任何成功注册即复位 1s）。
 
@@ -192,9 +205,11 @@ Alma 手机端互通可改回 `alma-relay-e2e/v1` 并实现其 `/c/<code>` 非 E
 |---|---|---|---|
 | `1000` | 任一侧 | 正常关闭（用户 stop / 请求结束） | 清理状态，无需重连 |
 | `1011` | server → phone | 注册的 agent 掉线，隧道被拆 | client `error`，可重连等 agent 回来 |
+| `4003` | server → agent | 注册密钥缺失或错误（§3） | agent 进 `error`，**不自动重连**；改正 key 后显式 reconnect |
+| `1008` | server → agent | 连接后 10s 内未 `register` | 正常 agent 不会触发；按退避重连 |
 | `4000` | server → agent | 新 agent 抢占同一配对，旧连接被踢 | agent 进 `replaced`，默认**不自动重连**等用户显式 reconnect（opt-in 自动回收见 §3） |
 | `4404` | server → phone | 挂起 60s 仍无 agent 注册 | client `error`，提示"桌面端未上线" |
 | `1006` | 传输层 | 异常断开（无 close 帧，射频掉线/网络切换） | client `error`，结合 watchdog/lastFrameAt 判断重连 |
 
 握手阶段的拒绝不走关闭码，走隧道内 `{"t":"err","message":"auth-failed"}`（错误码
-见 §2.2）；服务器对非法路由（`th` 非 64-hex、路径不匹配）直接 HTTP 400/404。
+见 §2.2）；服务器对非法路由（`th` 非 64-hex、路径不匹配）直接 HTTP 400/404；配对的手机连接数已满时回 503。

@@ -10,6 +10,13 @@ export function startRelayServer(port = 0, opts = {}) {
   // How long a phone with no registered agent waits before the server closes
   // it with 4404 (PROTOCOL §5 says 60s; tests shrink it to stay fast).
   const NO_AGENT_TIMEOUT_MS = opts.noAgentTimeoutMs ?? 60_000;
+  // Optional shared secret an agent's `register` must carry as `key`
+  // (PROTOCOL §3). Unset = open relay. Env var for self-hosting use.
+  const REGISTRATION_KEY = opts.registrationKey ?? process.env.RELAY_REGISTRATION_KEY ?? "";
+  // Parity with the Worker: agents must register within this window, and a
+  // pairing holds at most this many phone sockets.
+  const REGISTER_TIMEOUT_MS = opts.registerTimeoutMs ?? 10_000;
+  const MAX_PHONES_PER_ROOM = opts.maxPhonesPerRoom ?? 256;
   const server = http.createServer((req, res) => {
     res.writeHead(404).end("not found");
   });
@@ -21,6 +28,13 @@ export function startRelayServer(port = 0, opts = {}) {
   let nextId = 0;
 
   const sha256Hex = (s) => crypto.createHash("sha256").update(s).digest("hex");
+  // constant-time: hash both sides to equal length, then timingSafeEqual
+  const keyMatches = (given) =>
+    typeof given === "string" &&
+    crypto.timingSafeEqual(
+      crypto.createHash("sha256").update(given).digest(),
+      crypto.createHash("sha256").update(REGISTRATION_KEY).digest(),
+    );
 // parity with the Worker: caps that a legit handshake (<1 KB) never touches
 const EARLY_MAX_FRAMES = 256;
 const EARLY_MAX_BYTES = 64 * 1024;
@@ -97,10 +111,20 @@ const EARLY_MAX_BYTES = 64 * 1024;
       }
       th = sha256Hex(m[1]);
       role = "phone";
+      const r = rooms.get(th);
+      if (r && r.phones.size + r.pending.length >= MAX_PHONES_PER_ROOM) {
+        socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
       const room = roomFor(th);
       if (role === "agent") {
+        let registered = false;
+        const registerTimer = setTimeout(() => {
+          if (!registered) ws.close(1008, "register timeout");
+        }, REGISTER_TIMEOUT_MS);
+        registerTimer.unref();
         ws.on("message", (data) => {
           let msg;
           try {
@@ -108,8 +132,20 @@ const EARLY_MAX_BYTES = 64 * 1024;
           } catch {
             return;
           }
+          // Only the registered agent may drive tunnels (an unregistered or
+          // replaced socket must not inject wmsg/wclose into phone sockets).
+          if (msg.t !== "register" && room.agent !== ws) return;
           switch (msg.t) {
             case "register": {
+              // Key first: an unauthorized register must not preempt (4000)
+              // the real agent.
+              if (REGISTRATION_KEY && !keyMatches(msg.key)) {
+                ws.send(JSON.stringify({ t: "error", message: "Invalid registration key" }));
+                ws.close(4003, "Invalid registration key");
+                return;
+              }
+              registered = true;
+              clearTimeout(registerTimer);
               if (room.agent && room.agent !== ws) {
                 try {
                   room.agent.close(4000, "Another agent took over this pairing");

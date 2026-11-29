@@ -28,9 +28,10 @@ compromise of the pairing code itself (it is the credential).
 - The relay sees traffic metadata (sizes, timing); there is no padding or
   traffic shaping.
 - A leaked **routing token** (the phone-side connect URL) enables
-  agent-slot preemption / room DoS, but never decryption.
-- No built-in rate limiting or abuse controls — front public deployments
-  with Cloudflare WAF rules.
+  agent-slot preemption / room DoS, but never decryption — unless the relay
+  sets `RELAY_REGISTRATION_KEY`, which stops unknown agents from registering.
+- No built-in rate limiting — besides the optional registration key, front
+  public deployments with Cloudflare WAF rules.
 - The PAKE-style handshake is a homegrown scheme distilled from Alma's
   client. It binds the transcript into every key and compares confirms in
   constant time, but it is **not formally verified and has not been audited**.
