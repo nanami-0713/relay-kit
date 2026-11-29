@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Version negotiation, on both hops — reserved now so later frame-format
+  changes don't need a flag day.** No behavior change yet: everything is
+  still version 1.
+  - agent ↔ relay: `register` offers `proto`, `registered` answers
+    `min(agent, relay)`; missing = 1 either way. `RelayAgent.getStatus()`
+    gains `relayProtocol`; relays accept `RELAY_PROTOCOL` to cap the offer
+    (kill switch). PROTOCOL.md §3.1.
+  - phone ↔ agent: each E2E side's first encrypted frame is
+    `{t:"hello", v}`; both use the minimum, assuming v1 until the peer's
+    first frame arrives. Encrypted and counter-bound, so a relay can't
+    downgrade it; the handshake transcript is unchanged. New
+    `E2ESession.peerVersion` / `.version`, exports `RELAY_PROTOCOL_VERSION`
+    / `TUNNEL_VERSION`. PROTOCOL.md §4.1.
+  - Interop checked against the published 0.2.4 packages in both
+    directions (old agent ↔ new client, new agent ↔ old client): v1 peers
+    ignore `hello` and the extra fields.
+- **`GET /healthz`** on both relays: `{ok, edition, version, protocol}`.
+  AGENTS.md now verifies deployments with it.
+- New test: `test/negotiation.mjs` (`npm run test:negotiation`).
+
 - **Optional registration key.** Set `RELAY_REGISTRATION_KEY` on the relay
   (`wrangler secret put`, or env / `startRelayServer(port, { registrationKey })`
   for the Node relay) and `register` must carry it as `key`; otherwise

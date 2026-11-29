@@ -17,7 +17,17 @@ export function startRelayServer(port = 0, opts = {}) {
   // pairing holds at most this many phone sockets.
   const REGISTER_TIMEOUT_MS = opts.registerTimeoutMs ?? 10_000;
   const MAX_PHONES_PER_ROOM = opts.maxPhonesPerRoom ?? 256;
+  // Newest agent ↔ relay protocol (PROTOCOL §3.1); opts.protocol / env
+  // RELAY_PROTOCOL cap it, like the Worker's RELAY_PROTOCOL var.
+  const RELAY_PROTOCOL = 1;
+  const cap = Number(opts.protocol ?? process.env.RELAY_PROTOCOL);
+  const MAX_PROTOCOL = Number.isInteger(cap) && cap >= 1 ? Math.min(cap, RELAY_PROTOCOL) : RELAY_PROTOCOL;
   const server = http.createServer((req, res) => {
+    if (req.url === "/healthz") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, edition: "node", version: "0.2.5", protocol: MAX_PROTOCOL }));
+      return;
+    }
     res.writeHead(404).end("not found");
   });
   const wss = new WebSocketServer({ noServer: true });
@@ -152,7 +162,9 @@ const EARLY_MAX_BYTES = 64 * 1024;
                 } catch {}
               }
               room.agent = ws;
-              ws.send(JSON.stringify({ t: "registered" }));
+              const offered = Number(msg.proto);
+              const proto = Math.min(Number.isInteger(offered) && offered >= 1 ? offered : 1, MAX_PROTOCOL);
+              ws.send(JSON.stringify({ t: "registered", proto }));
               for (const p of room.pending) openTunnel(room, p);
               room.pending = [];
               break;

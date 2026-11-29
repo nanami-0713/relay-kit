@@ -111,6 +111,25 @@ server 回复：
 - agent 连接后须在 **10s** 内发 `register`，否则以 **`1008`** 关闭。
 - 每个配对最多 **256** 条并发手机连接，超出的 WebSocket 升级直接回 HTTP **503**。
 
+### 3.1 协议版本协商（agent ↔ relay）
+
+`register` 带 `proto`：agent 支持的**最高**版本；`registered` 回 `proto`：本连接使用
+的版本 = `min(agent 的 proto, relay 支持的最高版本)`。
+
+| agent | relay | 结果 |
+|---|---|---|
+| 不带 `proto`（旧 agent） | 任意 | 1 |
+| 带 `proto: n` | 旧 relay：回 `{"t":"registered"}`（无 `proto`） | 1（回复里没有 `proto` 即 1） |
+| 带 `proto: n` | 新 relay，最高 m | `min(n, m)` |
+
+当前只有版本 1——这一机制先占位，之后的帧格式改动（如以二进制帧取代
+`{t:"wmsg", b:<base64>}`）可以逐连接启用，新旧端混用不必同时升级。两边都忽略未知
+字段，所以加 `proto` 本身对旧端无影响。relay 可用 `RELAY_PROTOCOL` 环境变量压低
+对外提供的最高版本，作为新协议出问题时的回退开关。
+
+`GET /healthz` → `{"ok":true,"edition":"workers"|"node","version":"<relay 版本>","protocol":<最高协议>}`，
+用于确认部署的是哪个版本。
+
 心跳：agent 每 15s `ws.ping()`，一个周期无 `pong` → `terminate()` 并按退避重连（1s 起、翻倍、上限 30s；任何成功注册即复位 1s）。
 
 agent ↔ server 的其余帧即第 4 节的隧道帧（server 转）加 `pushed`（本文档范围外，可省略；无 APNs key 的服务器不实现，agent 不得依赖）。
@@ -148,6 +167,18 @@ WebSocket 隧道：
 
 \* `wopen` 有两个来源：① **非 E2E 模式**（本 kit 不实现）phone 在隧道明文里直接发；
 ② **E2E 模式** phone 直接 WS 连 `/c/<rt>/__e2e__`，由 **server 合成** `wopen{id, path:"/__alma_e2e__"}` 给 agent —— phone 对此无感知。
+
+### 4.1 隧道版本（phone ↔ agent，E2E 内）
+
+隧道帧在密文里，relay 看不到也帮不上，所以两端自己协商：握手完成后，**每一方发出的
+第一个加密帧**是 `{"t":"hello","v":<该方支持的最高隧道版本>}`。收到对方第一个加密帧时：
+是 `hello` 就记下 `v`（该帧不交给上层）；不是 `hello` 说明对方是不发 `hello` 的 v1 端，
+记为 1、照常处理该帧。双方使用 `min(己方, 对方)`；**在收到对方第一个加密帧之前一律按
+v1 行事**。
+
+`hello` 走加密且受 counter 约束（§2.3），relay 无法删掉或伪造它来降级会话；版本信息
+不进握手 transcript，所以密钥派生不变、与 v1 端兼容。v1 端对未知帧类型一律忽略，收到
+`hello` 无副作用。当前隧道版本为 1；请求体分块上传等隧道内的改动将以 v2 启用。
 
 ## 5. Phone 连接路径（E2E 模式）
 

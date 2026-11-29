@@ -54,6 +54,11 @@ async function startDev(port, extra = []) {
 {
   const { server, kill } = await startDev(PORT);
   try {
+    const h = await (await fetch(`${server}/healthz`)).json();
+    if (!(h.ok === true && h.edition === "workers" && Number.isInteger(h.protocol) && typeof h.version === "string")) {
+      throw new Error(`unexpected /healthz: ${JSON.stringify(h)}`);
+    }
+    console.log(`ok: /healthz → ${JSON.stringify(h)}`);
     // --proxy "" forces a DIRECT connection (the default in live.mjs is a
     // developer-machine proxy that CI and most machines don't have)
     await run("node", ["test/live.mjs", "--server", server, "--proxy", ""]);

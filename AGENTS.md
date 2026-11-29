@@ -21,9 +21,9 @@ The user wants their own relay on their own Cloudflare account.
    human** (or ask them for a `CLOUDFLARE_API_TOKEN` env var for
    non-interactive setups)
 3. `npx wrangler deploy` — prints the `*.workers.dev` URL when done
-4. Verify: `curl <url>/` returns `404 not found` → the worker is alive
-   (it only speaks `/agent` and `/c/<token>/__alma_e2e__`; a 404 on `/` is
-   the health signal)
+4. Verify: `curl <url>/healthz` returns
+   `{"ok":true,"edition":"workers","version":…,"protocol":…}` → the worker is
+   alive and you can see which version is deployed
 5. Optional, recommended when the URL is public: ask the user whether to
    gate registration, then `npx wrangler secret put RELAY_REGISTRATION_KEY`
    (agents must then pass `--key` / `RELAY_REGISTRATION_KEY`)
@@ -54,13 +54,19 @@ needs the `workerd` install script approved (`npm install-scripts approve worker
 - **PROTOCOL.md is the spec.** Behavior changes must update the spec and both
   server implementations (`workers/relay/src` + `test/fixtures/relay-server.mjs`)
   together. If doc and code disagree, that is a bug either way.
+- **Frame-format changes go behind a version** (PROTOCOL.md §3.1 relay
+  `proto`, §4.1 tunnel `hello`): bump `RELAY_PROTOCOL_VERSION` /
+  `TUNNEL_VERSION` in `packages/core/src/frames.ts` (and the relays' newest
+  protocol), and keep the old format working for peers that negotiated less.
 - `packages/core` stays zero-dependency, WebCrypto-only (Node ≥ 18, browsers,
   Capacitor WebViews must behave identically).
 - Keep the Workers server free-tier compatible (WebSocket Hibernation API,
   no always-on Durable Objects, no paid bindings).
 - Never commit: `wrangler.prod.toml` (the maintainer's real custom domain),
   `.npmrc` (may hold tokens), `dist/` (build output).
-- npm publishing (only if the user asks): bump versions in lockstep, run
+- npm publishing (only if the user asks): bump versions in lockstep (the
+  packages, plus `RELAY_VERSION` in `workers/relay/src/index.ts` and the
+  `/healthz` version in `test/fixtures/relay-server.mjs`), run
   `npm run build` first, publish in dependency order **core → agent →
    client** (tarballs ship compiled `dist/`; source-only tarballs cannot be
    imported from node_modules).

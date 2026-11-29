@@ -86,6 +86,8 @@ cd workers/relay
 npx wrangler deploy    # defaults to a workers.dev subdomain
 ```
 
+Check it with `curl https://<relay>/healthz` → `{"ok":true,"edition":"workers","version":…,"protocol":…}`.
+
 No build step, no config to fill in, no database to create — the Worker is the
 entire server, and a 24/7 agent plus occasional phone use fits in the free
 tier. `wrangler.toml` carries a commented example for binding a custom domain.
@@ -131,6 +133,7 @@ gateway API behind a local dashboard, a dev server, anything.
 | `test/watchdog.mjs` | Idle watchdog reaps half-dead tunnels instead of hanging requests |
 | `test/registration.mjs` | Registration key: missing/wrong key → 4003 without preempting, no frame injection from unregistered sockets, register timeout, per-pairing phone cap |
 | `test/live-registration.mjs` | The same key checks against a relay started with a key (`test:dev` runs it on the real Worker) |
+| `test/negotiation.mjs` | Version negotiation: relay `proto` (incl. legacy relays/agents), tunnel `hello` (v1 ↔ v2 settles on 1, hello never reaches the app), `/healthz` |
 | `test/gcm-stream.mjs` | E2E frame ordering: replayed, reordered, dropped and forged frames are all rejected |
 | `test/workers.mjs` | **The real Worker** under `wrangler dev` (miniflare): runs the two live tests below against the actual Durable Object code — in CI |
 | `test/live.mjs` | The same e2e against a deployed relay (`--server`, optional `--proxy`) |

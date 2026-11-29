@@ -75,6 +75,8 @@ cd workers/relay
 npx wrangler deploy    # 默认 workers.dev 子域
 ```
 
+用 `curl https://<relay>/healthz` 检查 → `{"ok":true,"edition":"workers","version":…,"protocol":…}`。
+
 无构建步骤、无需填配置、无需建数据库——这一个 Worker 就是完整的服务器，
 7×24 挂 agent + 偶尔手机访问落在免费额度内。给 Worker 绑自定义域名的方法
 见 `wrangler.toml` 里的注释示例。
@@ -117,6 +119,7 @@ CLI 会打印配对码与手机侧连接 URL。另一端用 `packages/client` �
 | `test/watchdog.mjs` | 空闲看门狗收割半死隧道而非挂死请求 |
 | `test/registration.mjs` | 注册密钥：缺失/错误 → 4003 且不抢占、未注册连接无法注入帧、注册超时、单配对手机连接上限 |
 | `test/live-registration.mjs` | 同样的密钥检查，跑在带 key 启动的 relay 上（`test:dev` 在真实 Worker 上跑） |
+| `test/negotiation.mjs` | 版本协商：relay 层 `proto`（含旧 relay/旧 agent）、隧道层 `hello`（v1 ↔ v2 取 1、hello 不交给上层）、`/healthz` |
 | `test/gcm-stream.mjs` | E2E 帧顺序：重放、乱序、丢帧、伪造帧一律拒绝 |
 | `test/workers.mjs` | **真 Worker** 跑在 `wrangler dev`（miniflare）下：把下面两个 live 测试打到真实 Durable Object 代码上——进 CI |
 | `test/live.mjs` | 同样的 e2e 打真实部署 relay（`--server`，可选 `--proxy`） |

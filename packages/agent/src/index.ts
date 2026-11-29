@@ -8,7 +8,7 @@
 
 import WebSocket from "ws";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import { E2E_PATH, E2ESession, deriveRoutingToken, sha256Hex } from "@hsinsekai-nanami/core";
+import { E2E_PATH, E2ESession, RELAY_PROTOCOL_VERSION, deriveRoutingToken, sha256Hex } from "@hsinsekai-nanami/core";
 import type { AgentFrame, ClientFrame } from "@hsinsekai-nanami/core";
 import { E2EResponder } from "./responder.ts";
 
@@ -99,6 +99,9 @@ export interface RelayAgentStatus {
   lastError: string | null;
   connectedAt: number | null;
   activeTunnels: number;
+  /** agent ↔ relay protocol negotiated on this connection (PROTOCOL.md §3.1);
+   *  null while not registered. A relay that answers without `proto` speaks 1. */
+  relayProtocol: number | null;
 }
 
 const BASE_RECONNECT_MS = 1_000;
@@ -137,6 +140,7 @@ export class RelayAgent {
   #heartbeatTimer: NodeJS.Timeout | null = null;
   #reclaimTimer: NodeJS.Timeout | null = null;
   #reclaimDelay = 0;
+  #relayProtocol: number | null = null;
   #httpAborts = new Map<string, AbortController>();
   #localSockets = new Map<string, WebSocket>();
   #responders = new Map<string, E2EResponder>();
@@ -155,6 +159,7 @@ export class RelayAgent {
       lastError: this.#lastError,
       connectedAt: this.#connectedAt,
       activeTunnels: this.#responders.size + this.#localSockets.size,
+      relayProtocol: this.#relayProtocol,
     };
   }
 
@@ -274,7 +279,13 @@ export class RelayAgent {
     ws.on("open", () => {
       this.#startHeartbeat(ws);
       const key = this.#config.registrationKey;
-      this.#send({ t: "register", tokenHash, name: this.#config.deviceName || "relay-agent", ...(key ? { key } : {}) });
+      this.#send({
+        t: "register",
+        tokenHash,
+        name: this.#config.deviceName || "relay-agent",
+        proto: RELAY_PROTOCOL_VERSION,
+        ...(key ? { key } : {}),
+      });
     });
     ws.on("message", (data) => {
       let frame: any;
@@ -419,6 +430,7 @@ export class RelayAgent {
   }
 
   #teardownTunnels() {
+    this.#relayProtocol = null;
     for (const a of this.#httpAborts.values()) a.abort();
     this.#httpAborts.clear();
     for (const s of this.#localSockets.values()) {
@@ -443,7 +455,10 @@ export class RelayAgent {
 
   #handleFrame(frame: any) {
     switch (frame.t) {
-      case "registered":
+      case "registered": {
+        // No `proto` in the reply = a relay that predates negotiation: v1.
+        const p = Number(frame.proto);
+        this.#relayProtocol = Number.isInteger(p) && p >= 1 ? Math.min(p, RELAY_PROTOCOL_VERSION) : 1;
         this.#lastError = null;
         this.#connectedAt = Date.now();
         this.#setState("connected");
@@ -455,6 +470,7 @@ export class RelayAgent {
         });
         this.#attempt = 0; // a later failure starts a fresh 1-based series
         break;
+      }
       case "error":
         this.#lastError = String(frame.message || "Relay error");
         this.#setState("error");

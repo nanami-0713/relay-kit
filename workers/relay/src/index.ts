@@ -17,9 +17,22 @@ export interface Env {
    *  When set, an agent's `register` must carry it as `key` (PROTOCOL.md §3);
    *  unset = open relay, as before. */
   RELAY_REGISTRATION_KEY?: string;
+  /** Optional cap on the agent ↔ relay protocol offered (a kill switch for a
+   *  newer protocol that misbehaves). Default: the newest this relay speaks. */
+  RELAY_PROTOCOL?: string;
 }
 
 const encoder = new TextEncoder();
+
+// Reported by /healthz. Bump together with the package versions on release.
+const RELAY_VERSION = "0.2.5";
+// Newest agent ↔ relay protocol this relay speaks (PROTOCOL.md §3.1).
+const RELAY_PROTOCOL = 1;
+
+function maxProtocol(env: Env): number {
+  const cap = Number(env.RELAY_PROTOCOL);
+  return Number.isInteger(cap) && cap >= 1 ? Math.min(cap, RELAY_PROTOCOL) : RELAY_PROTOCOL;
+}
 
 async function sha256Hex(s: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(s));
@@ -90,6 +103,10 @@ interface PhoneAtt {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === "/healthz") {
+      return Response.json({ ok: true, edition: "workers", version: RELAY_VERSION, protocol: maxProtocol(env) });
+    }
 
     // Desktop agent registration. The original request is forwarded verbatim:
     // stub.fetch() must carry the Upgrade header for the WS handshake to
@@ -239,7 +256,11 @@ export class RelayRoom implements DurableObject {
           } catch {}
         }
         ws.serializeAttachment({ role: "agent", reg: true, deadline: null } as AgentAtt);
-        this.#send(ws, JSON.stringify({ t: "registered" }));
+        // Answer the newest protocol both sides speak. An agent that offers
+        // none predates negotiation: 1.
+        const offered = Number(msg.proto);
+        const proto = Math.min(Number.isInteger(offered) && offered >= 1 ? offered : 1, maxProtocol(this.#env));
+        this.#send(ws, JSON.stringify({ t: "registered", proto }));
         for (const p of this.#state.getWebSockets("phone")) {
           const pa = p.deserializeAttachment() as PhoneAtt | undefined;
           if (pa && !pa.id) await this.#openTunnel(p, pa);

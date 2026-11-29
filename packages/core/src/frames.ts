@@ -19,6 +19,14 @@ export type AgentFrame =
 
 export const E2E_PATH = "/__alma_e2e__";
 
+/** Highest agent ↔ relay protocol this kit speaks (PROTOCOL.md §3.1). Sent as
+ *  `proto` in `register`; the relay answers the version both sides support. */
+export const RELAY_PROTOCOL_VERSION = 1;
+
+/** Highest phone ↔ agent tunnel version this kit speaks (PROTOCOL.md §4.1).
+ *  Announced in the first encrypted frame (`{t:"hello", v}`) of a session. */
+export const TUNNEL_VERSION = 1;
+
 /** Generate a 256-bit pairing code, base64url (same width as Alma's wy()). */
 export function generateCode(): string {
   const bytes = new Uint8Array(32);

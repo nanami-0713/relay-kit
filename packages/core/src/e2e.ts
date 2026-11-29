@@ -5,6 +5,7 @@
 // so out-of-order arrivals can't interleave crypto ops.
 
 import { b64uDecode, b64uEncode, deriveSessionKeys, generateEphemeral, GcmStream, timingSafeEqual } from "./crypto.ts";
+import { TUNNEL_VERSION } from "./frames.ts";
 
 export type E2ERole = "initiator" | "responder";
 
@@ -15,6 +16,8 @@ export interface E2ESessionOpts {
   onReady: () => void;
   onFrame: (frame: unknown) => void;
   onError: (message: string) => void;
+  /** Tunnel version to announce (default TUNNEL_VERSION). Tests override it. */
+  version?: number;
 }
 
 export class E2ESession {
@@ -24,6 +27,8 @@ export class E2ESession {
   #onReady: () => void;
   #onFrame: (frame: unknown) => void;
   #onError: (message: string) => void;
+  #version: number;
+  #peerVersion: number | null = null;
   #eph: Awaited<ReturnType<typeof generateEphemeral>> | null = null;
   #myNonce = crypto.getRandomValues(new Uint8Array(16));
   #keys: Awaited<ReturnType<typeof deriveSessionKeys>> | null = null;
@@ -43,6 +48,7 @@ export class E2ESession {
     this.#onReady = opts.onReady;
     this.#onFrame = opts.onFrame;
     this.#onError = opts.onError;
+    this.#version = opts.version ?? TUNNEL_VERSION;
   }
 
   async start() {
@@ -54,6 +60,18 @@ export class E2ESession {
 
   isReady(): boolean {
     return this.#state === "ready";
+  }
+
+  /** The peer's announced tunnel version: null until its first encrypted
+   *  frame arrives; 1 if that frame wasn't a `hello` (a v1 peer). */
+  get peerVersion(): number | null {
+    return this.#peerVersion;
+  }
+
+  /** The tunnel version both ends support, or null while it is still unknown.
+   *  Until it is known, behave as v1 (PROTOCOL.md §4.1). */
+  get version(): number | null {
+    return this.#peerVersion === null ? null : Math.min(this.#version, this.#peerVersion);
   }
 
   /** Queue a frame; flushes once the handshake completes. Order is preserved. */
@@ -86,7 +104,20 @@ export class E2ESession {
       } else {
         if (!this.#recvStream) return;
         const plain = await this.#recvStream.open(data);
-        this.#onFrame(JSON.parse(this.#dec.decode(plain)));
+        const frame = JSON.parse(this.#dec.decode(plain));
+        // The peer's first encrypted frame tells us its version: a `hello`
+        // (consumed here), or anything else from a v1 peer that sends none.
+        // It is encrypted and counter-bound, so a relay can't strip or
+        // forge it to downgrade the session.
+        if (this.#peerVersion === null) {
+          if (frame?.t === "hello") {
+            const v = Number(frame.v);
+            this.#peerVersion = Number.isInteger(v) && v >= 1 ? v : 1;
+            return;
+          }
+          this.#peerVersion = 1;
+        }
+        this.#onFrame(frame);
       }
     } catch (e) {
       this.#fail(e instanceof Error ? e.message : String(e));
@@ -159,6 +190,10 @@ export class E2ESession {
 
   async #markReady() {
     this.#state = "ready";
+    // Always the first encrypted frame of the session: queued before
+    // onReady() so nothing the app sends from that callback can overtake it
+    // (sendFrame chains in call order). v1 peers ignore unknown frame types.
+    void this.sendFrame({ t: "hello", v: this.#version });
     this.#onReady();
     const pending = this.#outbox;
     this.#outbox = [];
