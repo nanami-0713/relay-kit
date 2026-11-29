@@ -117,6 +117,7 @@ gateway API behind a local dashboard, a dev server, anything.
 | `test/phone-before-agent.mjs` | Client arrives before the agent — early frames buffer and replay |
 | `test/close-pending.mjs` | Teardown of a pending (not-yet-paired) client |
 | `test/watchdog.mjs` | Idle watchdog reaps half-dead tunnels instead of hanging requests |
+| `test/gcm-stream.mjs` | E2E frame ordering: replayed, reordered, dropped and forged frames are all rejected |
 | `test/workers.mjs` | **The real Worker** under `wrangler dev` (miniflare): runs the two live tests below against the actual Durable Object code — in CI |
 | `test/live.mjs` | The same e2e against a deployed relay (`--server`, optional `--proxy`) |
 | `test/live-pending.mjs` | Phone-before-agent against a deployed relay — early-frame buffering across isolate eviction |
@@ -171,8 +172,9 @@ each with a hint.
 
 **What the relay can never do:** read or forge tunnel traffic. Content keys
 never leave the two ends; the relay's view is ciphertext + routing token +
-timing/size metadata. Replay attempts are rejected by the receiver-side
-counter check (PROTOCOL.md §2.3).
+timing/size metadata. Replayed, reordered or silently dropped frames are all
+rejected by the receiver-side counter check, which accepts only the exact next
+counter (PROTOCOL.md §2.3).
 
 **What the relay (or whoever runs it) can still do — accepted by design:**
 
@@ -221,7 +223,7 @@ Report vulnerabilities via [SECURITY.md](SECURITY.md).
 - [x] Protocol distilled (`PROTOCOL.md`, checked line-by-line against the original)
 - [x] core / agent / client / Workers server / Node fixture
 - [x] Local e2e suite green (HTTP GET/POST, WS tunnel, wrong-code rejection, dual-agent preemption, fetch abort)
-- [x] Replay protection: receiver-side frame counter check on both ends
+- [x] Replay / drop / reorder protection: receiver-side exact-next-counter check on both ends
 - [x] The real Worker is exercised in CI (`test/workers.mjs` via `wrangler dev`) — not just the Node fixture
 - [x] Deployed on Cloudflare Workers; verified end-to-end from a real phone (tunnel → local gateway API → full web dashboard over the tunnel)
 - [x] WebSocket Hibernation API migration — idle pairings cost ≈ zero DO duration, verified in production

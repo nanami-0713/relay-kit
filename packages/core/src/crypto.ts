@@ -132,15 +132,18 @@ export async function deriveSessionKeys(p: HandshakeParams): Promise<SessionKeys
 }
 
 /**
- * Directional AES-GCM stream. IV = 4 zero bytes + strictly increasing uint64 BE
- * counter. The sender's strict increment guarantees nonce uniqueness; the
- * receiver rejects any counter <= the highest seen so far, which is what
- * actually stops replays (WebSocket delivery is ordered, so a legitimate
- * peer can never trigger it — only a duplicating middlebox can).
+ * Directional AES-GCM stream. IV = 4 zero bytes + uint64 BE counter that starts
+ * at 0 and goes up by exactly 1 per frame. The sender's increment guarantees
+ * nonce uniqueness; the receiver accepts only the exact next counter, which
+ * stops replays (counter repeats), reordering, *and* silent drops (counter
+ * skips). WebSocket delivery is ordered and lossless, so a legitimate peer
+ * can never trip it — only a middlebox (e.g. a malicious relay) that
+ * duplicates, reorders or deletes frames can. Rejecting only `counter <= last`
+ * would let a relay delete any frame in between undetected.
  */
 export class GcmStream {
   #counter = 0n;
-  #lastReceived: bigint | null = null;
+  #expected = 0n;
   #key: CryptoKey;
   constructor(key: CryptoKey) {
     this.#key = key;
@@ -158,10 +161,14 @@ export class GcmStream {
     const iv = frame.subarray(0, 12);
     const ct = frame.subarray(12);
     const counter = new DataView(iv.buffer, iv.byteOffset + 4, 8).getBigUint64(0);
-    if (this.#lastReceived !== null && counter <= this.#lastReceived) {
-      throw new Error(`E2E replay detected (counter ${counter} <= ${this.#lastReceived})`);
+    if (counter !== this.#expected) {
+      const what = counter < this.#expected ? "replay" : "dropped frame";
+      throw new Error(`E2E ${what} detected (counter ${counter}, expected ${this.#expected})`);
     }
-    this.#lastReceived = counter;
-    return new Uint8Array(await subtle.decrypt({ name: AEAD, iv: ab(iv) }, this.#key, ab(ct)));
+    const plain = new Uint8Array(await subtle.decrypt({ name: AEAD, iv: ab(iv) }, this.#key, ab(ct)));
+    // Advance only once the frame authenticated: a forged frame must not
+    // move the window.
+    this.#expected++;
+    return plain;
   }
 }

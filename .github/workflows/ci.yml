@@ -20,6 +20,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+      - run: npm run test:gcm
       - run: npm run test:pending
       - run: npm run test:close
       - run: npm run test:watchdog

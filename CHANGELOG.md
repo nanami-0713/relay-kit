@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **E2E: dropped frames are now detected (security fix).** `GcmStream.open`
+  used to reject only `counter <= highest seen`, which stops replays but
+  lets a relay silently delete any frame in between — e.g. one `hchunk`,
+  leaving the phone a truncated/spliced body that still ends in a valid
+  `hend`. The receiver now accepts only the exact next counter (replay,
+  reorder and drop all kill the session), and advances it only after the
+  frame authenticates. Honest peers are unaffected: they already send
+  consecutive counters from 0. PROTOCOL.md §2.3 updated; new test
+  `test/gcm-stream.mjs` (`npm run test:gcm`).
+
 ## 0.2.5 — 2026-11-01
 
 The two field failures every magpie-relay phone user hits, made legible —

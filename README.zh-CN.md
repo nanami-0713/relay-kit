@@ -104,6 +104,7 @@ CLI 会打印配对码与手机侧连接 URL。另一端用 `packages/client` �
 | `test/phone-before-agent.mjs` | client 先于 agent 到达——早帧缓冲与回放 |
 | `test/close-pending.mjs` | 未配对 client 的拆除路径 |
 | `test/watchdog.mjs` | 空闲看门狗收割半死隧道而非挂死请求 |
+| `test/gcm-stream.mjs` | E2E 帧顺序：重放、乱序、丢帧、伪造帧一律拒绝 |
 | `test/workers.mjs` | **真 Worker** 跑在 `wrangler dev`（miniflare）下：把下面两个 live 测试打到真实 Durable Object 代码上——进 CI |
 | `test/live.mjs` | 同样的 e2e 打真实部署 relay（`--server`，可选 `--proxy`） |
 | `test/live-pending.mjs` | 打真实部署 relay 的 phone-before-agent（跨 isolate 逐出的早帧缓冲） |
@@ -153,8 +154,8 @@ const agent = new RelayAgent({
 ## 安全与威胁模型
 
 **relay 永远做不到的事**：读取或伪造隧道流量。内容密钥不离开两端；relay 看到
-的只有密文 + 路由 token + 时序/尺寸元数据。重放会被接收端的 counter 校验拒绝
-（PROTOCOL.md §2.3）。
+的只有密文 + 路由 token + 时序/尺寸元数据。重放、乱序或被悄悄丢弃的帧都会被接收端的
+counter 校验拒绝——它只接受恰好下一个 counter（PROTOCOL.md §2.3）。
 
 **relay（或运营它的人）仍然能做的事——设计上接受**：
 
@@ -195,7 +196,7 @@ transcript 绑定、该常量时间的地方常量时间，但**未经形式化�
 - [x] 协议沉淀（PROTOCOL.md，与 Alma 原实现逐行对照）
 - [x] core / agent / client / Workers server / Node fixture
 - [x] 本地端到端测试全绿（HTTP GET/POST、WS 隧道、错码拒绝、双 agent 抢占、fetch 取消）
-- [x] 防重放：双端接收侧帧 counter 校验
+- [x] 防重放 / 丢帧 / 乱序：双端接收侧「恰好下一个」counter 校验
 - [x] 真 Worker 进 CI（`test/workers.mjs` 走 `wrangler dev`）——不再只测 Node fixture
 - [x] 部署 CF Workers；真机全链路验证（隧道 → 本地网关 API → 隧道上的完整 Web dashboard）
 - [x] WebSocket Hibernation API 迁移——空闲 pairing 时长 ≈ 0，已在生产验证
