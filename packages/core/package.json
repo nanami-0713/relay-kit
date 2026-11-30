@@ -1,6 +1,6 @@
 {
   "name": "@hsinsekai-nanami/core",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "E2E crypto + framing for the relay-e2e/v1 protocol (distilled from Alma's mobile relay)",
   "type": "module",
   "main": "dist/index.js",

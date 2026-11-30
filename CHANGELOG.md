@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-11-30
 
 - **Protocol v2 across both hops (`RELAY_PROTOCOL_VERSION = 2`, `TUNNEL_VERSION = 2`):**
   - **Binary framing (`BIN.{HCHUNK,HBODY,WBIN,WTEXT}`):** eliminates the double

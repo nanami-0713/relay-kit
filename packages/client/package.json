@@ -1,6 +1,6 @@
 {
   "name": "@hsinsekai-nanami/client",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "Phone/browser side of the relay-e2e/v1 tunnel: E2E client + fetch/WebSocket over the tunnel",
   "type": "module",
   "main": "dist/index.js",
@@ -29,7 +29,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@hsinsekai-nanami/core": "^0.2.2"
+    "@hsinsekai-nanami/core": "^0.3.0"
   },
   "license": "MIT"
 }

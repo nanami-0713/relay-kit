@@ -32,7 +32,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 // Reported by /healthz. Bump together with the package versions on release.
-const RELAY_VERSION = "0.2.5";
+const RELAY_VERSION = "0.3.0";
 // Newest agent ↔ relay protocol this relay speaks (PROTOCOL.md §3.1).
 const RELAY_PROTOCOL = 2;
 

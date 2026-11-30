@@ -74,7 +74,7 @@ export function startRelayServer(port = 0, opts = {}) {
   const server = http.createServer((req, res) => {
     if (req.url === "/healthz") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, edition: "node", version: "0.2.5", protocol: MAX_PROTOCOL }));
+      res.end(JSON.stringify({ ok: true, edition: "node", version: "0.3.0", protocol: MAX_PROTOCOL }));
       return;
     }
     res.writeHead(404).end("not found");
